@@ -23,3 +23,23 @@ Future<Map<String, String>> resolveTemplateOverlayPaths({
   }
   return resolved;
 }
+
+/// Resolves an optional event-owned background image path safely inside [eventId].
+Future<String?> resolveTemplateBackgroundPath({
+  required MediaStorageService storage,
+  required String eventId,
+  required TemplateDefinition template,
+}) async {
+  final relativePath = template.backgroundAssetPath;
+  if (relativePath == null || relativePath.trim().isEmpty) return null;
+  final file = await storage.resolveScopedFile(
+    eventId: eventId,
+    relativePath: relativePath,
+  );
+  if (!await file.exists()) {
+    throw MediaStorageException(
+      'Template background asset is missing for this event: $relativePath',
+    );
+  }
+  return file.path;
+}

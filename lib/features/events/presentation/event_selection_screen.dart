@@ -37,6 +37,10 @@ class _EventSelectionScreenState extends ConsumerState<EventSelectionScreen> {
     await showDialog<void>(context: context, builder: (_) => _GuestBrandingDialog(event: event));
   }
 
+  Future<void> _showEditEventDialog(StudioEvent event) async {
+    await showDialog<void>(context: context, builder: (_) => _EditEventDialog(event: event));
+  }
+
   Future<void> _confirmDeleteEvent(StudioEvent event) async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -149,6 +153,7 @@ class _EventSelectionScreenState extends ConsumerState<EventSelectionScreen> {
                                 .archiveEvent(event.id),
                             onDelete: () => _confirmDeleteEvent(event),
                             onBranding: () => _showBrandingDialog(event),
+                            onEdit: () => _showEditEventDialog(event),
                           ),
                           const SizedBox(height: AppSpacing.md),
                         ],
@@ -328,6 +333,7 @@ class _EventTile extends StatelessWidget {
     required this.onArchive,
     required this.onDelete,
     required this.onBranding,
+    required this.onEdit,
   });
 
   final StudioEvent event;
@@ -336,6 +342,7 @@ class _EventTile extends StatelessWidget {
   final VoidCallback onArchive;
   final VoidCallback onDelete;
   final VoidCallback onBranding;
+  final VoidCallback onEdit;
 
   @override
   Widget build(BuildContext context) {
@@ -386,6 +393,7 @@ class _EventTile extends StatelessWidget {
             spacing: AppSpacing.sm,
             runSpacing: AppSpacing.sm,
             children: [
+              StudioButton(label: 'Edit Settings', icon: Icons.tune, variant: StudioButtonVariant.secondary, onPressed: onEdit),
               StudioButton(label: 'Guest Branding', icon: Icons.branding_watermark_outlined, variant: StudioButtonVariant.secondary, onPressed: onBranding),
               if (!isActive && !isArchived)
                 StudioButton(
@@ -537,4 +545,248 @@ class _GuestBrandingDialogState extends ConsumerState<_GuestBrandingDialog> {
       FilledButton(onPressed: _saving || _loading ? null : _save, child: Text(_saving ? 'Saving…' : 'Save branding')),
     ],
   );
+}
+
+class _EditEventDialog extends ConsumerStatefulWidget {
+  const _EditEventDialog({required this.event});
+  final StudioEvent event;
+  @override
+  ConsumerState<_EditEventDialog> createState() => _EditEventDialogState();
+}
+
+class _EditEventDialogState extends ConsumerState<_EditEventDialog> {
+  late final TextEditingController _nameController;
+  late EventType _type;
+  late ExperienceMode _experience;
+  late PrintFormat _format;
+  late PrintApprovalMode _approval;
+  late int _photosPerSession;
+  late int _countdownSeconds;
+  late int _interShotDelaySeconds;
+  late bool _allowRetakes;
+  late int _maxRetakes;
+  late int _defaultPrintCopies;
+  late bool _slideshowEnabled;
+  late int _slideshowIntervalSeconds;
+  late bool _qrSharingEnabled;
+  late int _qrExpiryMinutes;
+  String? _error;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final e = widget.event;
+    final s = e.settings;
+    _nameController = TextEditingController(text: e.name);
+    _type = e.eventType;
+    _experience = s.experienceMode;
+    _format = s.printFormat;
+    _approval = s.printApprovalMode;
+    _photosPerSession = s.photosPerSession;
+    _countdownSeconds = s.countdownSeconds;
+    _interShotDelaySeconds = s.interShotDelaySeconds;
+    _allowRetakes = s.allowRetakes;
+    _maxRetakes = s.maxRetakes;
+    _defaultPrintCopies = s.defaultPrintCopies;
+    _slideshowEnabled = s.slideshowEnabled;
+    _slideshowIntervalSeconds = s.slideshowIntervalSeconds;
+    _qrSharingEnabled = s.qrSharingEnabled;
+    _qrExpiryMinutes = s.qrExpiryMinutes;
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    final name = _nameController.text.trim();
+    if (name.isEmpty) {
+      setState(() => _error = 'Event name cannot be empty.');
+      return;
+    }
+    setState(() { _saving = true; _error = null; });
+    final updated = widget.event.copyWith(
+      name: name,
+      eventType: _type,
+      settings: widget.event.settings.copyWith(
+        experienceMode: _experience,
+        printFormat: _format,
+        printApprovalMode: _approval,
+        photosPerSession: _photosPerSession,
+        countdownSeconds: _countdownSeconds,
+        interShotDelaySeconds: _interShotDelaySeconds,
+        allowRetakes: _allowRetakes,
+        maxRetakes: _maxRetakes,
+        defaultPrintCopies: _defaultPrintCopies,
+        slideshowEnabled: _slideshowEnabled,
+        slideshowIntervalSeconds: _slideshowIntervalSeconds,
+        qrSharingEnabled: _qrSharingEnabled,
+        qrExpiryMinutes: _qrExpiryMinutes,
+      ),
+    );
+    await ref.read(eventControllerProvider.notifier).updateEvent(updated);
+    if (mounted) Navigator.of(context).pop();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text('Edit Event • ${widget.event.name}'),
+      content: SizedBox(
+        width: 480,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 620),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                StudioTextField(
+                  label: 'Event Name',
+                  controller: _nameController,
+                  errorText: _error,
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                DropdownButtonFormField<EventType>(
+                  initialValue: _type,
+                  decoration: const InputDecoration(labelText: 'Event Type'),
+                  items: [for (final t in EventType.values) DropdownMenuItem(value: t, child: Text(t.label))],
+                  onChanged: _saving ? null : (v) { if (v != null) setState(() => _type = v); },
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                DropdownButtonFormField<ExperienceMode>(
+                  initialValue: _experience,
+                  decoration: const InputDecoration(labelText: 'Booth Experience'),
+                  items: [for (final m in ExperienceMode.values) DropdownMenuItem(value: m, child: Text(m.label))],
+                  onChanged: _saving ? null : (v) { if (v != null) setState(() => _experience = v); },
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                DropdownButtonFormField<PrintFormat>(
+                  initialValue: _format,
+                  decoration: const InputDecoration(labelText: 'Print Format'),
+                  items: [for (final f in PrintFormat.values) DropdownMenuItem(value: f, child: Text(f.label))],
+                  onChanged: _saving ? null : (v) { if (v != null) setState(() => _format = v); },
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                DropdownButtonFormField<int>(
+                  initialValue: _photosPerSession,
+                  decoration: const InputDecoration(labelText: 'Photos Per Sequence'),
+                  items: const [
+                    DropdownMenuItem(value: 1, child: Text('1 Photo')),
+                    DropdownMenuItem(value: 2, child: Text('2 Photos')),
+                    DropdownMenuItem(value: 3, child: Text('3 Photos')),
+                    DropdownMenuItem(value: 4, child: Text('4 Photos')),
+                    DropdownMenuItem(value: 6, child: Text('6 Photos')),
+                    DropdownMenuItem(value: 8, child: Text('8 Photos')),
+                  ],
+                  onChanged: _saving ? null : (v) { if (v != null) setState(() => _photosPerSession = v); },
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                Row(
+                  children: [
+                    Expanded(
+                      child: DropdownButtonFormField<int>(
+                        initialValue: _countdownSeconds.clamp(1, 10),
+                        decoration: const InputDecoration(labelText: 'Countdown (s)'),
+                        items: [for (final s in [1, 2, 3, 4, 5, 8, 10]) DropdownMenuItem(value: s, child: Text('${s}s'))],
+                        onChanged: _saving ? null : (v) { if (v != null) setState(() => _countdownSeconds = v); },
+                      ),
+                    ),
+                    const SizedBox(width: AppSpacing.sm),
+                    Expanded(
+                      child: DropdownButtonFormField<int>(
+                        initialValue: _interShotDelaySeconds.clamp(1, 10),
+                        decoration: const InputDecoration(labelText: 'Between Shots (s)'),
+                        items: [for (final s in [1, 2, 3, 4, 5, 8, 10]) DropdownMenuItem(value: s, child: Text('${s}s'))],
+                        onChanged: _saving ? null : (v) { if (v != null) setState(() => _interShotDelaySeconds = v); },
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Allow Retakes'),
+                  value: _allowRetakes,
+                  onChanged: _saving ? null : (v) => setState(() => _allowRetakes = v),
+                ),
+                if (_allowRetakes)
+                  DropdownButtonFormField<int>(
+                    initialValue: _maxRetakes.clamp(1, 5),
+                    decoration: const InputDecoration(labelText: 'Max Retakes Per Session'),
+                    items: [for (final n in [1, 2, 3, 4, 5]) DropdownMenuItem(value: n, child: Text('$n retake${n == 1 ? '' : 's'}'))],
+                    onChanged: _saving ? null : (v) { if (v != null) setState(() => _maxRetakes = v); },
+                  ),
+                const SizedBox(height: AppSpacing.sm),
+                Row(
+                  children: [
+                    Expanded(
+                      child: DropdownButtonFormField<int>(
+                        initialValue: _defaultPrintCopies.clamp(1, 10),
+                        decoration: const InputDecoration(labelText: 'Default Copies'),
+                        items: [for (var n = 1; n <= 10; n++) DropdownMenuItem(value: n, child: Text('$n'))],
+                        onChanged: _saving ? null : (v) { if (v != null) setState(() => _defaultPrintCopies = v); },
+                      ),
+                    ),
+                    const SizedBox(width: AppSpacing.sm),
+                    Expanded(
+                      child: DropdownButtonFormField<PrintApprovalMode>(
+                        initialValue: _approval,
+                        decoration: const InputDecoration(labelText: 'Print Approval'),
+                        items: [for (final a in PrintApprovalMode.values) DropdownMenuItem(value: a, child: Text(a.label))],
+                        onChanged: _saving ? null : (v) { if (v != null) setState(() => _approval = v); },
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Enable Live Slideshow'),
+                  value: _slideshowEnabled,
+                  onChanged: _saving ? null : (v) => setState(() => _slideshowEnabled = v),
+                ),
+                if (_slideshowEnabled)
+                  DropdownButtonFormField<int>(
+                    initialValue: _slideshowIntervalSeconds.clamp(2, 60),
+                    decoration: const InputDecoration(labelText: 'Slide Interval (s)'),
+                    items: [for (final s in [2, 3, 4, 5, 8, 10, 15, 20, 30, 60]) DropdownMenuItem(value: s, child: Text('${s}s'))],
+                    onChanged: _saving ? null : (v) { if (v != null) setState(() => _slideshowIntervalSeconds = v); },
+                  ),
+                const SizedBox(height: AppSpacing.sm),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Enable Local QR Sharing'),
+                  value: _qrSharingEnabled,
+                  onChanged: _saving ? null : (v) => setState(() => _qrSharingEnabled = v),
+                ),
+                if (_qrSharingEnabled)
+                  DropdownButtonFormField<int>(
+                    initialValue: [15, 30, 60, 120, 240, 480, 1440].contains(_qrExpiryMinutes) ? _qrExpiryMinutes : 120,
+                    decoration: const InputDecoration(labelText: 'QR Link Expiry'),
+                    items: const [
+                      DropdownMenuItem(value: 15, child: Text('15 minutes')),
+                      DropdownMenuItem(value: 30, child: Text('30 minutes')),
+                      DropdownMenuItem(value: 60, child: Text('1 hour')),
+                      DropdownMenuItem(value: 120, child: Text('2 hours')),
+                      DropdownMenuItem(value: 240, child: Text('4 hours')),
+                      DropdownMenuItem(value: 480, child: Text('8 hours')),
+                      DropdownMenuItem(value: 1440, child: Text('24 hours')),
+                    ],
+                    onChanged: _saving ? null : (v) { if (v != null) setState(() => _qrExpiryMinutes = v); },
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: _saving ? null : () => Navigator.of(context).pop(), child: const Text('Cancel')),
+        FilledButton(onPressed: _saving ? null : _save, child: Text(_saving ? 'Saving…' : 'Save Settings')),
+      ],
+    );
+  }
 }

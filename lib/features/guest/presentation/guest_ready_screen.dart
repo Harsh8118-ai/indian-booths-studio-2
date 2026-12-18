@@ -38,11 +38,13 @@ class _GuestReadyScreenState extends ConsumerState<GuestReadyScreen> {
   Widget build(BuildContext context) {
     final event = ref.watch(eventControllerProvider).activeEvent;
     final theme = Theme.of(context);
-    if (event == null) return Scaffold(body: Center(child: StudioCard(child: Column(mainAxisSize: MainAxisSize.min, children: [
+    if (event == null) {
+      return Scaffold(body: Center(child: StudioCard(child: Column(mainAxisSize: MainAxisSize.min, children: [
       const Icon(Icons.event_busy_outlined, size: 42), const SizedBox(height: AppSpacing.md),
       const Text('This experience is not available right now.'),
       const SizedBox(height: AppSpacing.md), StudioButton(label: 'Back to Welcome', onPressed: () => context.go(AppRoutes.welcome)),
     ]))));
+    }
     final brandingFuture = ref.read(mediaStorageServiceProvider).readGuestBranding(event.id);
     final settings = event.settings;
     final steps = <(IconData, String, String)>[
@@ -80,10 +82,10 @@ class _GuestReadyScreenState extends ConsumerState<GuestReadyScreen> {
           const SizedBox(height: AppSpacing.md),
           Text('Returning to welcome in $_remaining seconds if there is no activity.', textAlign: TextAlign.center, style: theme.textTheme.bodySmall?.copyWith(color: palette.muted)),
           const SizedBox(height: AppSpacing.md),
-          StudioButton(label: 'I’m Ready — Start Camera', icon: Icons.camera_alt_outlined, largeKiosk: true, isExpanded: true, onPressed: () { _idleTimer?.cancel(); _countdownTimer?.cancel(); context.push(AppRoutes.operatorCapture); }),
+          StudioButton(label: 'I’m Ready — Start Camera', icon: Icons.camera_alt_outlined, largeKiosk: true, isExpanded: true, onPressed: () { _idleTimer?.cancel(); _countdownTimer?.cancel(); context.push(AppRoutes.guestCapture); }),
           const SizedBox(height: AppSpacing.sm),
           TextButton(onPressed: () => context.go(AppRoutes.welcome), child: const Text('Back to welcome screen')),
-        ])))));
+        ]))))));
     }));
   }
 }

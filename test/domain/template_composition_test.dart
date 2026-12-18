@@ -34,6 +34,34 @@ void main() {
       expect(() => TemplateCatalog.builtIns(photoCount: 0), throwsArgumentError);
       expect(() => TemplateCatalog.builtIns(photoCount: 9), throwsArgumentError);
     });
+
+    test('all 23 default presets have valid 300 DPI geometry', () {
+      final presets = TemplateCatalog.allPresets();
+      expect(presets, hasLength(23));
+      final ids = <String>{};
+      for (final preset in presets) {
+        expect(ids.add(preset.id), isTrue, reason: 'Duplicate id ${preset.id}');
+        expect(preset.dpi, 300);
+        expect(preset.isBuiltin, isTrue);
+        TemplateGeometry.validate(preset);
+      }
+      expect(
+        presets.where((t) => TemplateCatalog.categoryOf(t) == TemplateLayoutCategory.strip2x6),
+        hasLength(7),
+      );
+      expect(
+        presets.where((t) => TemplateCatalog.categoryOf(t) == TemplateLayoutCategory.strip6x2),
+        hasLength(1),
+      );
+      expect(
+        presets.where((t) => TemplateCatalog.categoryOf(t) == TemplateLayoutCategory.portrait4x6),
+        hasLength(4),
+      );
+      expect(
+        presets.where((t) => TemplateCatalog.categoryOf(t) == TemplateLayoutCategory.landscape4x6),
+        hasLength(11),
+      );
+    });
   });
 
   group('TemplateCompositionService', () {

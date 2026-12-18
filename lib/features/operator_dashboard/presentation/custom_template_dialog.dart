@@ -258,8 +258,8 @@ class _CustomTemplateDialogState extends ConsumerState<CustomTemplateDialog> {
             Text('Layout style', style: Theme.of(context).textTheme.labelLarge),
             RadioGroup<_LayoutStyle>(
               groupValue: _style,
-              onChanged: _saving ? null : (value) {
-                if (value != null) {
+              onChanged: (value) {
+                if (!_saving && value != null) {
                   setState(() {
                     _style = value;
                     _slots = _buildSlots();
@@ -282,6 +282,7 @@ class _CustomTemplateDialogState extends ConsumerState<CustomTemplateDialog> {
               };
                   return RadioListTile<_LayoutStyle>(
                     value: style,
+                    enabled: !_saving,
                     title: Text(title), subtitle: Text(subtitle),
                     dense: true, contentPadding: EdgeInsets.zero);
                 }).toList(),
@@ -300,6 +301,7 @@ class _CustomTemplateDialogState extends ConsumerState<CustomTemplateDialog> {
             ],
           ),
         ),
+      ),
       ),
       actions: [
         TextButton(onPressed: _saving ? null : () => Navigator.of(context).pop(false),

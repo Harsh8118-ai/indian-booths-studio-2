@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:camera/camera.dart';
+import 'package:drift/drift.dart' show Variable;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -26,7 +27,9 @@ import '../../../domain/templates/template_models.dart';
 import '../../../domain/templates/template_overlay_assets.dart';
 
 class CaptureScreen extends ConsumerStatefulWidget {
-  const CaptureScreen({super.key});
+  const CaptureScreen({this.isGuestMode = false, super.key});
+
+  final bool isGuestMode;
 
   @override
   ConsumerState<CaptureScreen> createState() => _CaptureScreenState();
@@ -46,6 +49,9 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
   int _retakesUsed = 0;
   bool _connecting = false;
   bool _capturing = false;
+  bool _autoSequenceActive = false;
+  bool _showFlash = false;
+  String _sequencePrompt = 'Look at the camera and get ready to pose';
   bool _sessionPersisted = false;
   TemplateDefinition? _sessionTemplate;
   bool _composing = false;
@@ -166,9 +172,16 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         if (await file.exists()) compositionAbsolute = file.path;
       }
       final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
-      final transitioned = await db.customStatement(
+      final transitioned = await db.customUpdate(
         'UPDATE sessions SET state = ?, completed_at = NULL, approved_for_slideshow = 0, updated_at = ? WHERE id = ? AND event_id = ? AND state = ?',
-        ['capturing', now, requestedId, event.id, 'interrupted'],
+        variables: [
+          Variable.withString('capturing'),
+          Variable.withInt(now),
+          Variable.withString(requestedId),
+          Variable.withString(event.id),
+          Variable.withString('interrupted'),
+        ],
+        updates: {db.sessions},
       );
       if (transitioned != 1) throw StateError('This session changed while it was being restored. Refresh the Gallery and try again.');
       if (!mounted) return;
@@ -238,28 +251,28 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
     final activeId = await repository.activeTemplateId(event.id);
     for (final item in items) {
       if (item.id == activeId &&
+          item.eventId == event.id &&
           item.printFormat == event.settings.printFormat &&
           item.photoSlots.length == event.settings.photosPerSession) {
         return item;
       }
     }
-    final builtin = TemplateCatalog.builtIns(
+    final eventBuiltin = TemplateCatalog.forEvent(
+      eventId: event.id,
       format: event.settings.printFormat,
       photoCount: event.settings.photosPerSession,
-    ).single;
-    await repository.saveForEvent(event.id, TemplateDefinition(
-      id: builtin.id,
-      name: builtin.name,
-      printFormat: builtin.printFormat,
-      canvasWidthPx: builtin.canvasWidthPx,
-      canvasHeightPx: builtin.canvasHeightPx,
-      dpi: builtin.dpi,
-      photoSlots: builtin.photoSlots,
-      eventId: event.id,
-      isBuiltin: true,
-    ));
-    await repository.setActive(event.id, builtin.id);
-    return builtin;
+    );
+    // Reuse an already-saved event-scoped built-in copy (including any overlays
+    // added by the operator) instead of overwriting it.
+    for (final item in items) {
+      if (item.id == eventBuiltin.id && item.eventId == event.id) {
+        await repository.setActive(event.id, item.id);
+        return item;
+      }
+    }
+    await repository.saveForEvent(event.id, eventBuiltin);
+    await repository.setActive(event.id, eventBuiltin.id);
+    return eventBuiltin;
   }
 
   Future<void> _ensureSession(StudioEvent event) async {
@@ -299,6 +312,11 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
     final tempPath = p.join(Directory.systemTemp.path, 'ibs_composition_${_uuid.v4()}.jpg');
     try {
       final storage = ref.read(mediaStorageServiceProvider);
+      final backgroundPath = await resolveTemplateBackgroundPath(
+        storage: storage,
+        eventId: event.id,
+        template: template,
+      );
       final overlayPaths = await resolveTemplateOverlayPaths(
         storage: storage,
         eventId: event.id,
@@ -308,6 +326,7 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         template: template,
         photoPaths: _photos.map((photo) => photo.absolutePath).toList(),
         outputPath: tempPath,
+        backgroundPath: backgroundPath,
         overlayAssetPaths: overlayPaths,
       );
       final bytes = await File(result.outputPath).readAsBytes();
@@ -319,9 +338,19 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         bytes: bytes,
       );
       final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
-      final updated = await ref.read(studioDatabaseProvider).customStatement(
+      final db = ref.read(studioDatabaseProvider);
+      final updated = await db.customUpdate(
         'UPDATE sessions SET final_composition_path = ?, state = ?, completed_at = ?, updated_at = ? WHERE id = ? AND event_id = ? AND state = ?',
-        [stored.relativePath, 'reviewing', now, now, sessionId, event.id, 'capturing'],
+        variables: [
+          Variable.withString(stored.relativePath),
+          Variable.withString('reviewing'),
+          Variable.withInt(now),
+          Variable.withInt(now),
+          Variable.withString(sessionId),
+          Variable.withString(event.id),
+          Variable.withString('capturing'),
+        ],
+        updates: {db.sessions},
       );
       if (updated != 1) throw StateError('The session changed before its composition could be saved.');
       if (mounted) setState(() { _compositionPath = stored.absolutePath; _compositionRelativePath = stored.relativePath; _originalCompositionPath = stored.absolutePath; });
@@ -338,9 +367,19 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
       final eventId = ref.read(eventControllerProvider).activeEvent?.id;
       if (eventId == null) throw StateError('The active event is unavailable.');
-      final updated = await ref.read(studioDatabaseProvider).customStatement(
+      final db = ref.read(studioDatabaseProvider);
+      final updated = await db.customUpdate(
         'UPDATE sessions SET state = ?, completed_at = ?, updated_at = ? WHERE id = ? AND event_id = ? AND state IN (?, ?)',
-        ['completed', now, now, _sessionId, eventId, 'reviewing', 'completed'],
+        variables: [
+          Variable.withString('completed'),
+          Variable.withInt(now),
+          Variable.withInt(now),
+          Variable.withString(_sessionId!),
+          Variable.withString(eventId),
+          Variable.withString('reviewing'),
+          Variable.withString('completed'),
+        ],
+        updates: {db.sessions},
       );
       if (updated != 1) throw StateError('The session could not be completed because its state changed.');
     }
@@ -371,9 +410,18 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
       final eventId = ref.read(eventControllerProvider).activeEvent?.id;
       if (eventId == null) throw StateError('The active event is unavailable.');
-      final updated = await ref.read(studioDatabaseProvider).customStatement(
+      final db = ref.read(studioDatabaseProvider);
+      final updated = await db.customUpdate(
         'UPDATE sessions SET state = ?, updated_at = ? WHERE id = ? AND event_id = ? AND state IN (?, ?)',
-        ['interrupted', now, _sessionId, eventId, 'capturing', 'reviewing'],
+        variables: [
+          Variable.withString('interrupted'),
+          Variable.withInt(now),
+          Variable.withString(_sessionId!),
+          Variable.withString(eventId),
+          Variable.withString('capturing'),
+          Variable.withString('reviewing'),
+        ],
+        updates: {db.sessions},
       );
       if (updated != 1) throw StateError('The session state changed before it could be safely interrupted.');
     }
@@ -409,7 +457,47 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
     context.go(AppRoutes.welcome);
   }
 
-  Future<void> _capture({bool isRetake = false}) async {
+  Future<void> _startAutoSequence() async {
+    final event = ref.read(eventControllerProvider).activeEvent;
+    if (event == null || _capturing || _autoSequenceActive || _connecting || _selectedCamera == null) {
+      return;
+    }
+    final targetCount = _sessionTargetShotCount ?? event.settings.photosPerSession;
+    if (_photos.length >= targetCount) return;
+
+    setState(() {
+      _autoSequenceActive = true;
+      _error = null;
+    });
+    try {
+      while (mounted && _photos.length < targetCount) {
+        final shotNumber = _photos.length + 1;
+        setState(() {
+          _sequencePrompt = 'Get ready for photo $shotNumber of $targetCount!';
+        });
+        await _capture(partOfSequence: true);
+        if (!mounted || _error != null) break;
+        if (_photos.length < targetCount) {
+          final delaySeconds = event.settings.interShotDelaySeconds.clamp(1, 10);
+          setState(() {
+            _sequencePrompt = 'Great shot! Next pose coming up…';
+          });
+          await Future<void>.delayed(Duration(seconds: delaySeconds));
+        }
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _autoSequenceActive = false;
+          _sequencePrompt = _photos.length >= targetCount
+              ? 'Your photo set is ready!'
+              : 'Look at the camera and get ready to pose';
+        });
+      }
+    }
+  }
+
+  Future<void> _capture({bool isRetake = false, bool partOfSequence = false}) async {
     final event = ref.read(eventControllerProvider).activeEvent;
     if (event == null || _capturing || _connecting || _selectedCamera == null) {
       return;
@@ -440,7 +528,13 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         await Future<void>.delayed(const Duration(seconds: 1));
       }
       if (!mounted) return;
-      setState(() => _countdown = 0);
+      setState(() {
+        _countdown = 0;
+        _showFlash = true;
+      });
+      unawaited(Future<void>.delayed(const Duration(milliseconds: 180), () {
+        if (mounted) setState(() => _showFlash = false);
+      }));
 
       _sessionId ??= _uuid.v4();
       await _ensureSession(event);
@@ -479,9 +573,16 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
             throw StateError('This capture session is no longer active.');
           }
           if (isRetake) {
-            final replaced = await db.customStatement(
+            final replaced = await db.customUpdate(
               'UPDATE captures SET is_selected = 0, updated_at = ? WHERE id = ? AND session_id = ? AND event_id = ? AND media_type = ? AND is_selected = 1',
-              [now, oldId, _sessionId, event.id, 'photo'],
+              variables: [
+                Variable.withInt(now),
+                Variable.withString(oldId!),
+                Variable.withString(_sessionId!),
+                Variable.withString(event.id),
+                Variable.withString('photo'),
+              ],
+              updates: {db.captures},
             );
             if (replaced != 1) throw StateError('The photo selected for retake is no longer available.');
           } else {
@@ -615,9 +716,16 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
     }
     await db.transaction(() async {
       for (var index = 0; index < _captureIds.length; index++) {
-        final updated = await db.customStatement(
+        final updated = await db.customUpdate(
           'UPDATE captures SET edit_recipe_json = ?, updated_at = ? WHERE id = ? AND session_id = ? AND event_id = ? AND is_selected = 1',
-          [jsonEncode(_guestPhotoRecipes[index].toJson()), now, _captureIds[index], sessionId, event.id],
+          variables: [
+            Variable.withString(jsonEncode(_guestPhotoRecipes[index].toJson())),
+            Variable.withInt(now),
+            Variable.withString(_captureIds[index]),
+            Variable.withString(sessionId),
+            Variable.withString(event.id),
+          ],
+          updates: {db.captures},
         );
         if (updated != 1) throw StateError('A selected photo changed while saving its edit. Please retry.');
       }
@@ -755,14 +863,35 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       final tempComposition = p.join(Directory.systemTemp.path, 'ibs_guest_composition_${_uuid.v4()}.jpg');
       temporaryFiles.add(File(tempComposition));
       final storage = ref.read(mediaStorageServiceProvider);
+      final backgroundPath = await resolveTemplateBackgroundPath(
+        storage: storage,
+        eventId: event.id,
+        template: _sessionTemplate!,
+      );
       final overlays = await resolveTemplateOverlayPaths(storage: storage, eventId: event.id, template: _sessionTemplate!);
-      final result = await ref.read(templateCompositionServiceProvider).compose(template: _sessionTemplate!, photoPaths: processedPaths, outputPath: tempComposition, overlayAssetPaths: overlays);
+      final result = await ref.read(templateCompositionServiceProvider).compose(
+        template: _sessionTemplate!,
+        photoPaths: processedPaths,
+        outputPath: tempComposition,
+        backgroundPath: backgroundPath,
+        overlayAssetPaths: overlays,
+      );
       final bytes = await File(result.outputPath).readAsBytes();
       final stored = await storage.writeSessionMediaAtomically(eventId: event.id, sessionId: _sessionId!, folder: SessionMediaFolder.finalOutput, fileName: 'composition_edit_${_uuid.v4()}.jpg', bytes: bytes);
       final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
-      final updated = await ref.read(studioDatabaseProvider).customStatement(
+      final db = ref.read(studioDatabaseProvider);
+      final updated = await db.customUpdate(
         'UPDATE sessions SET final_composition_path = ?, state = ?, updated_at = ? WHERE id = ? AND event_id = ? AND state IN (?, ?)',
-        [stored.relativePath, 'reviewing', now, _sessionId, event.id, 'reviewing', 'capturing'],
+        variables: [
+          Variable.withString(stored.relativePath),
+          Variable.withString('reviewing'),
+          Variable.withInt(now),
+          Variable.withString(_sessionId!),
+          Variable.withString(event.id),
+          Variable.withString('reviewing'),
+          Variable.withString('capturing'),
+        ],
+        updates: {db.sessions},
       );
       if (updated != 1) throw StateError('The session changed before the edited preview could be saved.');
       if (mounted) setState(() { _compositionPath = stored.absolutePath; _compositionRelativePath = stored.relativePath; });
@@ -786,7 +915,7 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
           const SizedBox(height: AppSpacing.sm),
           const Text('Connect your phone to the same Wi-Fi network as the photo booth.'),
           SelectableText(url, textAlign: TextAlign.center),
-          Text('Link expires in ' + event.settings.qrExpiryMinutes.toString() + ' minutes.'),
+          Text('Link expires in ${event.settings.qrExpiryMinutes} minutes.'),
         ]),
         actions: [TextButton(onPressed: () => Navigator.of(dialogContext).pop(), child: const Text('Close'))],
       ));
@@ -800,21 +929,51 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
     setState(() => _printing = true);
     try {
       final queue = ref.read(printQueueManagerProvider);
-      var job = await queue.enqueue(eventId: event.id, sessionId: _sessionId!, relativeFilePath: _compositionRelativePath!, format: event.settings.printFormat, copies: event.settings.defaultPrintCopies, approvalMode: event.settings.printApprovalMode);
-      if (job.status == PrintJobStatus.awaitingApproval) {
-        final approved = await showDialog<bool>(context: context, builder: (dialogContext) => AlertDialog(
-          title: const Text('Confirm Your Print'),
-          content: Text('Print ' + event.settings.defaultPrintCopies.toString() + ' photo copies?'),
-          actions: [
-            TextButton(onPressed: () => Navigator.of(dialogContext).pop(false), child: const Text('Not now')),
-            FilledButton(onPressed: () => Navigator.of(dialogContext).pop(true), child: const Text('Approve Print')),
-          ],
-        ));
+      if (event.settings.printApprovalMode == PrintApprovalMode.guest) {
+        if (!mounted) return;
+        final approved = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('Confirm Your Print'),
+            content: Text('Print ${event.settings.defaultPrintCopies} ${event.settings.defaultPrintCopies == 1 ? 'copy' : 'copies'} of your photo?'),
+            actions: [
+              TextButton(onPressed: () => Navigator.of(dialogContext).pop(false), child: const Text('Not now')),
+              FilledButton(onPressed: () => Navigator.of(dialogContext).pop(true), child: const Text('Approve & Print')),
+            ],
+          ),
+        );
         if (approved != true) return;
-        await queue.approve(job.id);
       }
-      job = await queue.processNext() ?? job;
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(job.status == PrintJobStatus.needsVerification ? 'Print submitted. Please collect your photo from the attendant.' : job.status == PrintJobStatus.failed ? 'Print could not be submitted. Please ask the booth attendant.' : 'Print request added to the booth queue.')));
+      var job = await queue.enqueue(
+        eventId: event.id,
+        sessionId: _sessionId!,
+        relativeFilePath: _compositionRelativePath!,
+        format: event.settings.printFormat,
+        copies: event.settings.defaultPrintCopies,
+        approvalMode: event.settings.printApprovalMode,
+      );
+      if (job.status == PrintJobStatus.awaitingApproval) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Print request sent to the booth attendant for approval.')),
+          );
+        }
+        return;
+      }
+      if (job.status == PrintJobStatus.pending) {
+        job = await queue.processJob(job.id, eventId: event.id) ?? job;
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(
+            job.status == PrintJobStatus.needsVerification
+                ? 'Print submitted. Please collect your photo from the attendant.'
+                : job.status == PrintJobStatus.failed
+                    ? 'Print could not be submitted. Please ask the booth attendant.'
+                    : 'Print request added to the booth queue.',
+          )),
+        );
+      }
     } catch (error) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not queue print: $error')));
     } finally { if (mounted) setState(() => _printing = false); }
@@ -831,8 +990,12 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       appBar: AppBar(
         backgroundColor: AppColors.charcoalInk,
         foregroundColor: Colors.white,
-        leading: IconButton(tooltip: 'Leave guest session', onPressed: _showCompletion ? _returnToWelcome : _leaveCaptureSafely, icon: const Icon(Icons.home_outlined)),
-        title: Text(event == null ? 'Photo Capture' : (_sessionId == null ? 'Capture • ${event.name}' : 'Resume Session • ${event.name}')),
+        leading: IconButton(
+          tooltip: widget.isGuestMode ? 'Leave session' : 'Back',
+          onPressed: _showCompletion ? _returnToWelcome : _leaveCaptureSafely,
+          icon: const Icon(Icons.home_outlined),
+        ),
+        title: Text(event == null ? 'Photo Capture' : (widget.isGuestMode ? event.name : (_sessionId == null ? 'Capture • ${event.name}' : 'Resume Session • ${event.name}'))),
         actions: [
           IconButton(
             tooltip: 'Switch built-in camera',
@@ -892,6 +1055,8 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
                                           ),
                                   ),
                                 ),
+                              if (_showFlash)
+                                const ColoredBox(color: Colors.white),
                               if (_countdown > 0)
                                 ColoredBox(
                                   color: Colors.black45,
@@ -930,7 +1095,7 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
                     child: Column(
                       children: [
                         Text(
-                          _photos.length >= target ? 'Your photo set is ready!' : 'Look at the camera and get ready to pose',
+                          _sequencePrompt,
                           style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
                         ),
                         const SizedBox(height: AppSpacing.sm),
@@ -966,34 +1131,38 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
                                 event.settings.allowRetakes &&
                                 _retakesUsed < event.settings.maxRetakes)
                               OutlinedButton.icon(
-                                onPressed: _capturing ? null : () => _capture(isRetake: true),
+                                onPressed: _capturing || _autoSequenceActive ? null : () => _capture(isRetake: true),
                                 icon: const Icon(Icons.refresh),
                                 label: const Text('Retake Last'),
                               ),
-                            const SizedBox(width: AppSpacing.md),
                             if (_photos.length >= target)
                               OutlinedButton.icon(
-                                onPressed: _capturing ? null : _finishSession,
+                                onPressed: _capturing || _autoSequenceActive ? null : _finishSession,
                                 icon: const Icon(Icons.check_circle_outline),
                                 label: const Text('Finish & New Session'),
                               ),
-                            const SizedBox(width: AppSpacing.md),
-                            FilledButton.icon(
-                              onPressed: !ready ||
-                                      _capturing ||
-                                      _composing ||
-                                      _photos.length >= target
-                                  ? null
-                                  : () => _capture(),
-                              icon: const Icon(Icons.camera_alt),
-                              label: Text(
-                                _photos.length >= target
-                                    ? 'Capture Complete'
-                                    : _capturing
-                                        ? 'Capturing…'
-                                        : 'Take Photo',
+                            if (_photos.length < target)
+                              FilledButton.icon(
+                                onPressed: !ready || _capturing || _autoSequenceActive || _composing
+                                    ? null
+                                    : (widget.isGuestMode ? _startAutoSequence : () => _startAutoSequence()),
+                                icon: const Icon(Icons.camera_alt),
+                                label: Text(
+                                  _autoSequenceActive || _capturing
+                                      ? 'Capturing…'
+                                      : _photos.isEmpty
+                                          ? 'Start $target-Photo Sequence'
+                                          : 'Continue Sequence',
+                                ),
                               ),
-                            ),
+                            if (!widget.isGuestMode && _photos.length < target)
+                              OutlinedButton.icon(
+                                onPressed: !ready || _capturing || _autoSequenceActive || _composing
+                                    ? null
+                                    : () => _capture(),
+                                icon: const Icon(Icons.camera_outlined),
+                                label: const Text('Single Shot'),
+                              ),
                           ],
                         ),
                         const SizedBox(height: AppSpacing.md),

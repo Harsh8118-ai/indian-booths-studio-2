@@ -31,6 +31,7 @@ class _OverlayManagerDialogState extends ConsumerState<OverlayManagerDialog> {
   final _uuid = const Uuid();
   late List<TemplateOverlayLayer> _layers;
   final Map<String, File> _previewFiles = {};
+  File? _backgroundFile;
   OverlayAssetRole _role = OverlayAssetRole.frame;
   bool _busy = false;
   String? _selectedAssetId;
@@ -45,6 +46,18 @@ class _OverlayManagerDialogState extends ConsumerState<OverlayManagerDialog> {
 
   Future<void> _loadPreviewFiles() async {
     final storage = ref.read(mediaStorageServiceProvider);
+    final bgPath = widget.template.backgroundAssetPath;
+    if (bgPath != null && bgPath.isNotEmpty) {
+      try {
+        final file = await storage.resolveScopedFile(
+          eventId: widget.event.id,
+          relativePath: bgPath,
+        );
+        if (await file.exists() && mounted) {
+          setState(() => _backgroundFile = file);
+        }
+      } catch (_) {}
+    }
     for (final layer in _layers) {
       try {
         final file = await storage.resolveScopedFile(
@@ -258,6 +271,10 @@ class _OverlayManagerDialogState extends ConsumerState<OverlayManagerDialog> {
             return Stack(
               clipBehavior: Clip.hardEdge,
               children: [
+                if (_backgroundFile != null)
+                  Positioned.fill(
+                    child: Image.file(_backgroundFile!, fit: BoxFit.fill),
+                  ),
                 for (final slot in widget.template.photoSlots)
                   Positioned(
                     left: slot.xPx * scaleX,

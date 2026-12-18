@@ -1,5 +1,8 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:drift/drift.dart' show Variable;
@@ -12,16 +15,21 @@ import '../../../app/providers/studio_providers.dart';
 import '../../../app/router/app_router.dart';
 import '../../../core/design_system/app_colors.dart';
 import '../../../core/design_system/app_spacing.dart';
+import '../../../data/printing/printer_profile_repository.dart';
 import '../../../domain/camera/camera_driver.dart';
 import '../../../domain/events/event_models.dart';
 import '../../../domain/printing/printer_adapter.dart';
+import '../../../domain/storage/storage_engine.dart';
 import '../../../shared/widgets/section_header.dart';
 import '../../../shared/widgets/studio_button.dart';
 import '../../../shared/widgets/studio_card.dart';
 import '../../../shared/widgets/studio_nav_rail.dart';
 import '../../../shared/widgets/studio_status_badge.dart';
+import '../../../shared/widgets/template_layout_thumbnail.dart';
+import '../../../domain/templates/template_package_service.dart';
 import '../../events/application/event_controller.dart';
 import 'analytics/event_operations_analytics.dart';
+import 'import_template_dialog.dart';
 import 'photo_editor_dialog.dart';
 import 'custom_template_dialog.dart';
 import 'overlay_manager_dialog.dart';
@@ -195,6 +203,7 @@ class _OverviewTab extends ConsumerWidget {
     final analytics = activeEvent == null
         ? null
         : ref.watch(eventOperationsAnalyticsProvider(activeEvent!.id));
+    final storageHealth = ref.watch(_storageHealthProvider);
     final dateText = activeEvent != null
         ? DateFormat.yMMMd().format(activeEvent!.eventDate.toLocal())
         : null;
@@ -322,6 +331,43 @@ class _OverviewTab extends ConsumerWidget {
                 const SizedBox(width: AppSpacing.md),
                 Expanded(child: printerCard),
               ],
+            );
+          },
+        ),
+        const SizedBox(height: AppSpacing.lg),
+        storageHealth.when(
+          loading: () => const StudioCard(child: LinearProgressIndicator()),
+          error: (error, _) => StudioCard(child: Text('Storage monitor unavailable: $error')),
+          data: (report) {
+            final freeGb = (report.availableBytes / (1024 * 1024 * 1024)).toStringAsFixed(1);
+            final usedMb = (report.usedByStudioBytes / (1024 * 1024)).toStringAsFixed(1);
+            final tone = report.isCriticalBlock
+                ? StudioBadgeTone.error
+                : report.isLowStorageWarning
+                    ? StudioBadgeTone.warning
+                    : StudioBadgeTone.success;
+            final label = report.isCriticalBlock
+                ? 'CRITICAL SPACE'
+                : report.isLowStorageWarning
+                    ? 'LOW STORAGE'
+                    : 'HEALTHY';
+            return StudioCard(
+              child: Row(
+                children: [
+                  const Icon(Icons.storage_outlined, color: AppColors.charcoalInk),
+                  const SizedBox(width: AppSpacing.sm),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Device Storage Monitor', style: Theme.of(context).textTheme.titleSmall),
+                        Text('Studio media used: $usedMb MB • Available space: $freeGb GB', style: Theme.of(context).textTheme.bodySmall),
+                      ],
+                    ),
+                  ),
+                  StudioStatusBadge(label: label, tone: tone),
+                ],
+              ),
             );
           },
         ),
@@ -759,9 +805,9 @@ class _PrinterProfilesPanel extends ConsumerWidget {
         const SizedBox(height: AppSpacing.sm),
         TextField(controller: identifier, decoration: const InputDecoration(labelText: 'Printer identifier / model', hintText: 'e.g. Android system printer name')),
         const SizedBox(height: AppSpacing.sm),
-        DropdownButtonFormField<String>(value: paper, decoration: const InputDecoration(labelText: 'Paper format'), items: const [DropdownMenuItem(value: '4x6', child: Text('4×6 inch')), DropdownMenuItem(value: '2x6', child: Text('2×6 inch strip'))], onChanged: (value) { if (value != null) setLocal(() => paper = value); }),
+        DropdownButtonFormField<String>(initialValue: paper, decoration: const InputDecoration(labelText: 'Paper format'), items: const [DropdownMenuItem(value: '4x6', child: Text('4×6 inch')), DropdownMenuItem(value: '2x6', child: Text('2×6 inch strip'))], onChanged: (value) { if (value != null) setLocal(() => paper = value); }),
         const SizedBox(height: AppSpacing.sm),
-        DropdownButtonFormField<String>(value: cut, decoration: const InputDecoration(labelText: 'Cut mode (profile metadata)'), items: const [DropdownMenuItem(value: 'standard', child: Text('Standard')), DropdownMenuItem(value: 'auto', child: Text('Automatic')), DropdownMenuItem(value: 'manual', child: Text('Manual'))], onChanged: (value) { if (value != null) setLocal(() => cut = value); }),
+        DropdownButtonFormField<String>(initialValue: cut, decoration: const InputDecoration(labelText: 'Cut mode (profile metadata)'), items: const [DropdownMenuItem(value: 'standard', child: Text('Standard')), DropdownMenuItem(value: 'auto', child: Text('Automatic')), DropdownMenuItem(value: 'manual', child: Text('Manual'))], onChanged: (value) { if (value != null) setLocal(() => cut = value); }),
         CheckboxListTile(contentPadding: EdgeInsets.zero, value: makeDefault, title: const Text('Use as default printer profile'), onChanged: (value) => setLocal(() => makeDefault = value ?? false)),
         const Text('The Android system print dialog still selects the actual printer for each print. Profile settings are saved locally and do not pair hardware.', style: TextStyle(fontSize: 12)),
       ])),
@@ -793,7 +839,7 @@ class _PrinterProfilesPanel extends ConsumerWidget {
       profiles.when(
         loading: () => const LinearProgressIndicator(),
         error: (error, stack) => Text('Could not load profiles: $error'),
-        data: (items) => items.isEmpty ? const Text('No saved printer profiles. Add one to record printer name, paper and cut preferences.') : Column(children: items.map((profile) => ListTile(contentPadding: EdgeInsets.zero, leading: Icon(profile.isDefault ? Icons.check_circle : Icons.print_outlined), title: Text(profile.displayName), subtitle: Text('${profile.hardwareIdentifier} • ${profile.paperSize} • ${profile.cutMode} cut${profile.lastConnectedAt == null ? '' : ' • Checked ${DateFormat.yMMMd().add_jm().format(profile.lastConnectedAt!.toLocal())}'}'), trailing: PopupMenuButton<String>(onSelected: (action) async { try { final repository = ref.read(printerProfileRepositoryProvider); if (action == 'default') await repository.setDefault(profile.id); if (action == 'edit') { await _editProfile(context, ref, profile: profile); return; } if (action == 'delete') await repository.delete(profile.id); ref.invalidate(printerProfilesProvider); } catch (error) { if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Printer profile action failed: $error'))); } }, itemBuilder: (_) => [if (!profile.isDefault) const PopupMenuItem(value: 'default', child: Text('Set as default')), const PopupMenuItem(value: 'edit', child: Text('Edit')), const PopupMenuItem(value: 'delete', child: Text('Delete'))]),),).toList()),
+        data: (items) => items.isEmpty ? const Text('No saved printer profiles. Add one to record printer name, paper and cut preferences.') : Column(children: items.map((profile) => ListTile(contentPadding: EdgeInsets.zero, leading: Icon(profile.isDefault ? Icons.check_circle : Icons.print_outlined), title: Text(profile.displayName), subtitle: Text('${profile.hardwareIdentifier} • ${profile.paperSize} • ${profile.cutMode} cut${profile.lastConnectedAt == null ? '' : ' • Checked ${DateFormat.yMMMd().add_jm().format(profile.lastConnectedAt!.toLocal())}'}'), trailing: PopupMenuButton<String>(onSelected: (action) async { final messenger = ScaffoldMessenger.maybeOf(context); try { final repository = ref.read(printerProfileRepositoryProvider); if (action == 'default') await repository.setDefault(profile.id); if (action == 'edit') { if (!context.mounted) return; await _editProfile(context, ref, profile: profile); return; } if (action == 'delete') await repository.delete(profile.id); ref.invalidate(printerProfilesProvider); } catch (error) { messenger?.showSnackBar(SnackBar(content: Text('Printer profile action failed: $error'))); } }, itemBuilder: (_) => [if (!profile.isDefault) const PopupMenuItem(value: 'default', child: Text('Set as default')), const PopupMenuItem(value: 'edit', child: Text('Edit')), const PopupMenuItem(value: 'delete', child: Text('Delete'))]),),).toList()),
       ),
       const SizedBox(height: AppSpacing.xs),
       Text('Capabilities: ${adapter.capabilities.supportedFormats.map((format) => format.label).join(' • ')} • Hardware completion telemetry: ${adapter.capabilities.supportsHardwareCompletionTelemetry ? 'Available' : 'Unavailable'}', style: Theme.of(context).textTheme.bodySmall),
@@ -805,14 +851,82 @@ final _printJobsProvider = FutureProvider.family<List<PrintJob>, String>((ref, e
   return ref.watch(printQueueManagerProvider).jobsForEvent(eventId);
 });
 
-class _TemplatesTab extends ConsumerWidget {
+final _storageHealthProvider = FutureProvider<StorageHealthReport>((ref) {
+  return ref.watch(mediaStorageServiceProvider).checkStorageHealth();
+});
+
+class _TemplatesTab extends ConsumerStatefulWidget {
   const _TemplatesTab({required this.activeEvent});
 
   final StudioEvent? activeEvent;
 
+  @override
+  ConsumerState<_TemplatesTab> createState() => _TemplatesTabState();
+}
+
+class _TemplatesTabState extends ConsumerState<_TemplatesTab> {
+  TemplateLayoutCategory _category = TemplateLayoutCategory.all;
+
+  StudioEvent? get activeEvent => widget.activeEvent;
+
   Future<void> _refresh(WidgetRef ref, String eventId) async {
     ref.invalidate(_eventTemplatesProvider(eventId));
     ref.invalidate(_activeTemplateIdProvider(eventId));
+  }
+
+  Future<void> _syncEventProfileIfNeeded(
+    StudioEvent event,
+    TemplateDefinition template,
+  ) async {
+    if (event.settings.printFormat == template.printFormat &&
+        event.settings.photosPerSession == template.photoSlots.length) {
+      return;
+    }
+    final updated = event.copyWith(
+      settings: event.settings.copyWith(
+        printFormat: template.printFormat,
+        photosPerSession: template.photoSlots.length,
+      ),
+    );
+    await ref.read(eventControllerProvider.notifier).updateEvent(updated);
+  }
+
+  Future<void> _exportTemplate(
+    BuildContext context,
+    StudioEvent event,
+    TemplateDefinition template,
+  ) async {
+    try {
+      final storage = ref.read(mediaStorageServiceProvider);
+      final jsonText = await const TemplatePackageService().exportPackageJson(
+        storage: storage,
+        eventId: event.id,
+        template: template,
+      );
+      final safeName = template.name
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
+          .replaceAll(RegExp(r'^_+|_+$'), '');
+      final bytes = Uint8List.fromList(utf8.encode(jsonText));
+      final savedPath = await FilePicker.platform.saveFile(
+        dialogTitle: 'Export Template Package',
+        fileName: '${safeName.isEmpty ? 'template' : safeName}.json',
+        type: FileType.custom,
+        allowedExtensions: const ['json'],
+        bytes: bytes,
+      );
+      if (savedPath != null && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Exported "${template.name}" package.')),
+        );
+      }
+    } catch (error) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not export template: $error')),
+        );
+      }
+    }
   }
 
   Future<void> _duplicate(
@@ -974,7 +1088,7 @@ class _TemplatesTab extends ConsumerWidget {
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final event = activeEvent;
     if (event == null) {
       return const Column(
@@ -991,8 +1105,11 @@ class _TemplatesTab extends ConsumerWidget {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       SectionHeader(
         title: 'Template Library',
-        subtitle: 'Create, reuse, rename and organise event-specific print layouts.',
-        trailing: StudioStatusBadge(label: event.settings.printFormat.label, tone: StudioBadgeTone.accent),
+        subtitle: '23 default 2×6, 6×2 & 4×6 layouts plus custom design and package import.',
+        trailing: StudioStatusBadge(
+          label: '${event.settings.printFormat.label} • ${event.settings.photosPerSession} shots',
+          tone: StudioBadgeTone.accent,
+        ),
       ),
       const SizedBox(height: AppSpacing.md),
       Wrap(
@@ -1000,8 +1117,28 @@ class _TemplatesTab extends ConsumerWidget {
         runSpacing: AppSpacing.sm,
         children: [
           StudioButton(
-            label: 'Create Custom Template',
+            label: 'Import Design / Package',
+            icon: Icons.upload_file_outlined,
+            onPressed: () async {
+              final imported = await showDialog<TemplateDefinition>(
+                context: context,
+                builder: (_) => ImportTemplateDialog(event: event),
+              );
+              if (imported != null) {
+                await _syncEventProfileIfNeeded(event, imported);
+                await _refresh(ref, event.id);
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('Imported and activated "${imported.name}".')),
+                  );
+                }
+              }
+            },
+          ),
+          StudioButton(
+            label: 'Create Custom Layout',
             icon: Icons.add_box_outlined,
+            variant: StudioButtonVariant.secondary,
             onPressed: () async {
               final created = await showDialog<bool>(
                 context: context,
@@ -1013,7 +1150,7 @@ class _TemplatesTab extends ConsumerWidget {
           FutureBuilder<TemplateDefinition?>(
             future: _resolveActiveTemplate(ref, event),
             builder: (context, snapshot) => StudioButton(
-              label: 'Manage Template Overlays',
+              label: 'Manage Overlays',
               icon: Icons.layers_outlined,
               variant: StudioButtonVariant.secondary,
               onPressed: snapshot.data == null ? null : () async {
@@ -1027,82 +1164,152 @@ class _TemplatesTab extends ConsumerWidget {
           ),
         ],
       ),
+      const SizedBox(height: AppSpacing.md),
+      SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            for (final category in TemplateLayoutCategory.values)
+              Padding(
+                padding: const EdgeInsets.only(right: AppSpacing.xs),
+                child: ChoiceChip(
+                  label: Text(category.label),
+                  selected: _category == category,
+                  onSelected: (_) => setState(() => _category = category),
+                ),
+              ),
+          ],
+        ),
+      ),
       const SizedBox(height: AppSpacing.lg),
       templates.when(
         loading: () => const Center(child: CircularProgressIndicator()),
         error: (error, stack) => StudioCard(child: Text('Could not load templates: $error')),
         data: (items) {
-          final available = items.where((item) =>
-            item.printFormat == event.settings.printFormat &&
-            item.photoSlots.length == event.settings.photosPerSession).toList();
-          final builtin = TemplateCatalog.builtIns(
-            format: event.settings.printFormat,
-            photoCount: event.settings.photosPerSession,
-          ).single;
-          if (!available.any((item) => item.id == builtin.id)) available.add(builtin);
-          if (available.isEmpty) {
-            return const StudioCard(child: Text('No templates match this event capture profile.'));
+          final eventOwned = items.where((item) => item.eventId == event.id).toList();
+          final available = <TemplateDefinition>[...eventOwned];
+          final existingIds = available.map((t) => t.id).toSet();
+          for (final preset in TemplateCatalog.allPresets(eventId: event.id)) {
+            if (!existingIds.contains(preset.id)) {
+              available.add(preset);
+              existingIds.add(preset.id);
+            }
+          }
+          final filtered = _category == TemplateLayoutCategory.all
+              ? available
+              : available.where((t) => TemplateCatalog.categoryOf(t) == _category).toList();
+          if (filtered.isEmpty) {
+            return StudioCard(
+              child: Text(
+                _category == TemplateLayoutCategory.custom
+                    ? 'No custom or imported templates yet. Use "Import Design / Package" or "Create Custom Layout" above.'
+                    : 'No templates in this category.',
+              ),
+            );
           }
           return Wrap(
             spacing: AppSpacing.md,
             runSpacing: AppSpacing.md,
-            children: available.map((template) {
+            children: filtered.map((template) {
               final selected = activeId.value == template.id;
               final manageable = !template.isBuiltin && template.eventId == event.id;
               return SizedBox(
-                width: 340,
+                width: 310,
                 child: StudioCard(
+                  borderColor: selected ? AppColors.mutedOlive : AppColors.hairlineBorder,
+                  backgroundColor: selected ? AppColors.mutedOliveSoft : AppColors.ivoryElevated,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      Container(
+                        width: double.infinity,
+                        height: 152,
+                        padding: const EdgeInsets.all(AppSpacing.sm),
+                        decoration: BoxDecoration(
+                          color: AppColors.warmGreySurface,
+                          borderRadius: BorderRadius.circular(AppSpacing.radiusSm),
+                        ),
+                        child: _TemplatePreviewLoader(
+                          eventId: event.id,
+                          template: template,
+                        ),
+                      ),
+                      const SizedBox(height: AppSpacing.sm),
                       Wrap(
                         spacing: AppSpacing.xs,
                         runSpacing: AppSpacing.xs,
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          Text(template.name, style: Theme.of(context).textTheme.titleMedium),
                           if (selected) const StudioStatusBadge(label: 'ACTIVE', tone: StudioBadgeTone.success),
                           StudioStatusBadge(
-                            label: template.isBuiltin ? 'BUILT-IN' : 'CUSTOM',
+                            label: template.isBuiltin ? 'DEFAULT' : 'CUSTOM',
                             tone: template.isBuiltin ? StudioBadgeTone.neutral : StudioBadgeTone.accent,
+                          ),
+                          StudioStatusBadge(
+                            label: template.formatCategoryLabel,
+                            tone: StudioBadgeTone.neutral,
                           ),
                         ],
                       ),
-                      const SizedBox(height: AppSpacing.sm),
-                      Text('${template.canvasWidthPx} × ${template.canvasHeightPx} px • ${template.dpi} DPI'),
-                      Text('${template.photoSlots.length} photo slots • ${template.printFormat.label}'),
-                      if (template.overlayLayers.isNotEmpty)
-                        Text('${template.overlayLayers.length} overlay layers'),
+                      const SizedBox(height: AppSpacing.xs),
+                      Text(
+                        template.name,
+                        style: Theme.of(context).textTheme.titleMedium,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${template.photoSlots.length} pose${template.photoSlots.length == 1 ? '' : 's'} • '
+                        '${template.canvasWidthPx}×${template.canvasHeightPx} px • ${template.dpi} DPI',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                      if (template.backgroundAssetPath != null || template.overlayLayers.isNotEmpty)
+                        Text(
+                          [
+                            if (template.backgroundAssetPath != null) 'Custom background',
+                            if (template.overlayLayers.isNotEmpty) '${template.overlayLayers.length} overlay(s)',
+                          ].join(' • '),
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
                       const SizedBox(height: AppSpacing.md),
                       StudioButton(
-                        label: selected ? 'Selected' : 'Use This Template',
+                        label: selected ? 'Active Layout' : 'Use This Template',
                         icon: selected ? Icons.check_circle : Icons.check,
                         variant: selected ? StudioButtonVariant.tonal : StudioButtonVariant.primary,
+                        isExpanded: true,
                         onPressed: selected ? null : () async {
                           try {
                             final repository = ref.read(templateRepositoryProvider);
                             if (!template.isBuiltin && template.eventId == event.id) {
                               await repository.setActive(event.id, template.id);
                             } else {
+                              final targetId = template.isBuiltin
+                                  ? (template.eventId == event.id
+                                      ? template.id
+                                      : TemplateCatalog.eventScopedId(template.id, event.id))
+                                  : template.id;
                               final eventCopy = TemplateDefinition(
-                                id: template.id,
+                                id: targetId,
                                 name: template.name,
                                 printFormat: template.printFormat,
                                 canvasWidthPx: template.canvasWidthPx,
                                 canvasHeightPx: template.canvasHeightPx,
                                 dpi: template.dpi,
                                 photoSlots: template.photoSlots,
+                                backgroundAssetPath: template.backgroundAssetPath,
                                 overlayLayers: template.overlayLayers,
                                 eventId: event.id,
                                 isBuiltin: true,
                               );
                               await repository.saveForEvent(event.id, eventCopy);
-                              await repository.setActive(event.id, template.id);
+                              await repository.setActive(event.id, targetId);
                             }
+                            await _syncEventProfileIfNeeded(event, template);
                             await _refresh(ref, event.id);
                             if (context.mounted) {
                               ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(content: Text('${template.name} is now active.')),
+                                SnackBar(content: Text('${template.name} is now active (${template.photoSlots.length} photos).')),
                               );
                             }
                           } catch (error) {
@@ -1114,37 +1321,36 @@ class _TemplatesTab extends ConsumerWidget {
                           }
                         },
                       ),
-                      if (manageable) ...[
-                        const SizedBox(height: AppSpacing.sm),
-                        Wrap(
-                          spacing: AppSpacing.xs,
-                          runSpacing: AppSpacing.xs,
-                          children: [
+                      const SizedBox(height: AppSpacing.xs),
+                      Wrap(
+                        spacing: AppSpacing.xs,
+                        runSpacing: AppSpacing.xs,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: () => _duplicate(context, ref, event, template, available),
+                            icon: const Icon(Icons.copy_outlined, size: 16),
+                            label: Text(manageable ? 'Duplicate' : 'Customize'),
+                          ),
+                          if (manageable || template.overlayLayers.isNotEmpty || template.backgroundAssetPath != null)
                             OutlinedButton.icon(
-                              onPressed: () => _duplicate(context, ref, event, template, available),
-                              icon: const Icon(Icons.copy_outlined),
-                              label: const Text('Duplicate'),
+                              onPressed: () => _exportTemplate(context, event, template),
+                              icon: const Icon(Icons.file_download_outlined, size: 16),
+                              label: const Text('Export'),
                             ),
+                          if (manageable) ...[
                             OutlinedButton.icon(
                               onPressed: () => _rename(context, ref, event, template),
-                              icon: const Icon(Icons.edit_outlined),
+                              icon: const Icon(Icons.edit_outlined, size: 16),
                               label: const Text('Rename'),
                             ),
                             OutlinedButton.icon(
                               onPressed: selected ? null : () => _delete(context, ref, event, template),
-                              icon: const Icon(Icons.delete_outline),
+                              icon: const Icon(Icons.delete_outline, size: 16),
                               label: const Text('Delete'),
                             ),
                           ],
-                        ),
-                      ] else ...[
-                        const SizedBox(height: AppSpacing.xs),
-                        OutlinedButton.icon(
-                          onPressed: () => _duplicate(context, ref, event, template, available),
-                          icon: const Icon(Icons.copy_outlined),
-                          label: const Text('Duplicate to Custom'),
-                        ),
-                      ],
+                        ],
+                      ),
                     ],
                   ),
                 ),
@@ -1154,6 +1360,68 @@ class _TemplatesTab extends ConsumerWidget {
         },
       ),
     ]);
+  }
+}
+
+class _TemplatePreviewLoader extends ConsumerWidget {
+  const _TemplatePreviewLoader({
+    required this.eventId,
+    required this.template,
+  });
+
+  final String eventId;
+  final TemplateDefinition template;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final hasAssets = (template.backgroundAssetPath?.isNotEmpty ?? false) ||
+        template.overlayLayers.isNotEmpty;
+    if (!hasAssets) {
+      return TemplateLayoutThumbnail(
+        template: template,
+        maxWidth: 250,
+        maxHeight: 132,
+      );
+    }
+    return FutureBuilder<(File?, Map<String, File>)>(
+      future: _loadAssets(ref),
+      builder: (context, snapshot) {
+        final pair = snapshot.data;
+        return TemplateLayoutThumbnail(
+          template: template,
+          maxWidth: 250,
+          maxHeight: 132,
+          backgroundFile: pair?.$1,
+          overlayFiles: pair?.$2 ?? const <String, File>{},
+        );
+      },
+    );
+  }
+
+  Future<(File?, Map<String, File>)> _loadAssets(WidgetRef ref) async {
+    final storage = ref.read(mediaStorageServiceProvider);
+    File? bgFile;
+    if (template.backgroundAssetPath != null &&
+        template.backgroundAssetPath!.isNotEmpty) {
+      try {
+        final resolved = await storage.resolveScopedFile(
+          eventId: eventId,
+          relativePath: template.backgroundAssetPath!,
+        );
+        if (await resolved.exists()) bgFile = resolved;
+      } catch (_) {}
+    }
+    final overlays = <String, File>{};
+    for (final layer in template.overlayLayers) {
+      try {
+        final resolved = await storage.resolveScopedFile(
+          eventId: eventId,
+          relativePath: layer.relativePath,
+        );
+        if (await resolved.exists()) overlays[layer.assetId] = resolved;
+      } catch (_) {}
+    }
+    return (bgFile, overlays);
   }
 }
 
@@ -1197,7 +1465,7 @@ class _GalleryTab extends ConsumerWidget {
     }
 
     final sessions = ref.watch(_gallerySessionsProvider(event.id));
-    final recoverySessions = sessions.valueOrNull?.where((item) => item.state == 'interrupted').toList() ?? const <_GallerySession>[];
+    final recoverySessions = sessions.value?.where((item) => item.state == 'interrupted').toList() ?? const <_GallerySession>[];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1250,9 +1518,17 @@ class _GalleryTab extends ConsumerWidget {
                       ],
                     ));
                     if (confirm != true) return;
-                    final changed = await ref.read(studioDatabaseProvider).customStatement(
+                    final db = ref.read(studioDatabaseProvider);
+                    final changed = await db.customUpdate(
                       'UPDATE sessions SET state = ?, approved_for_slideshow = 0, updated_at = ? WHERE id = ? AND event_id = ? AND state = ?',
-                      ['abandoned', DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000, item.id, event.id, 'interrupted'],
+                      variables: [
+                        Variable.withString('abandoned'),
+                        Variable.withInt(DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000),
+                        Variable.withString(item.id),
+                        Variable.withString(event.id),
+                        Variable.withString('interrupted'),
+                      ],
+                      updates: {db.sessions},
                     );
                     if (changed == 1) ref.invalidate(_gallerySessionsProvider(event.id));
                   },
@@ -1575,10 +1851,21 @@ class _GallerySessionCard extends ConsumerWidget {
               children: [
                 OutlinedButton.icon(
                   onPressed: session.compositionPath == null || session.mediaIssues > 0 ? null : () async {
+                    final db = ref.read(studioDatabaseProvider);
                     final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
-                    final changed = await ref.read(studioDatabaseProvider).customStatement(
+                    final changed = await db.customUpdate(
                       'UPDATE sessions SET state = ?, completed_at = ?, updated_at = ? WHERE id = ? AND event_id = ? AND state IN (?, ?, ?)',
-                      ['completed', now, now, session.id, eventId, 'reviewing', 'completed', 'interrupted'],
+                      variables: [
+                        Variable.withString('completed'),
+                        Variable.withInt(now),
+                        Variable.withInt(now),
+                        Variable.withString(session.id),
+                        Variable.withString(eventId),
+                        Variable.withString('reviewing'),
+                        Variable.withString('completed'),
+                        Variable.withString('interrupted'),
+                      ],
+                      updates: {db.sessions},
                     );
                     if (changed == 1) onChanged();
                   },
@@ -1587,9 +1874,18 @@ class _GallerySessionCard extends ConsumerWidget {
                 ),
                 FilledButton.tonalIcon(
                   onPressed: session.compositionPath == null || session.mediaIssues > 0 || session.state == 'interrupted' || session.state == 'abandoned' ? null : () async {
-                    final changed = await ref.read(studioDatabaseProvider).customStatement(
+                    final db = ref.read(studioDatabaseProvider);
+                    final changed = await db.customUpdate(
                       'UPDATE sessions SET approved_for_slideshow = ?, updated_at = ? WHERE id = ? AND event_id = ? AND state IN (?, ?)',
-                      [!session.approved, DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000, session.id, eventId, 'reviewing', 'completed'],
+                      variables: [
+                        Variable.withBool(!session.approved),
+                        Variable.withInt(DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000),
+                        Variable.withString(session.id),
+                        Variable.withString(eventId),
+                        Variable.withString('reviewing'),
+                        Variable.withString('completed'),
+                      ],
+                      updates: {db.sessions},
                     );
                     if (changed == 1) onChanged();
                   },
@@ -1609,14 +1905,14 @@ class _GallerySessionCard extends ConsumerWidget {
                         approvalMode: printApprovalMode,
                       );
                       if (job.status == PrintJobStatus.pending) {
-                        await queue.processNext(eventId: eventId);
+                        await queue.processJob(job.id, eventId: eventId);
                       }
                       onChanged();
                       if (context.mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(content: Text(
                             job.status == PrintJobStatus.awaitingApproval
-                              ? 'Print job queued and waiting for guest approval.'
+                              ? 'Print job queued and waiting for operator approval.'
                               : 'Print job submitted. Verify the physical output in the printer queue.',
                           )),
                         );
@@ -1642,7 +1938,7 @@ class _GallerySessionCard extends ConsumerWidget {
                         job.status == PrintJobStatus.awaitingApproval).toList();
                       if (waiting.isEmpty) throw StateError('No print job is waiting for approval.');
                       await queue.approve(waiting.first.id, eventId: eventId);
-                      final processedJob = await queue.processNext(eventId: eventId);
+                      final processedJob = await queue.processJob(waiting.first.id, eventId: eventId);
                       onChanged();
                       final statusMessage = processedJob == null
                           ? 'No pending print job was processed.'

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
@@ -43,6 +44,48 @@ class TemplateCompositionService {
     if (jpegQuality < 1 || jpegQuality > 100) {
       throw ArgumentError.value(jpegQuality, 'jpegQuality');
     }
+
+    final request = _ComposeRequest(
+      template: template,
+      photoPaths: List<String>.unmodifiable(photoPaths),
+      outputPath: outputPath,
+      backgroundPath: backgroundPath,
+      overlayPath: overlayPath,
+      overlayAssetPaths: Map<String, String>.unmodifiable(overlayAssetPaths),
+      jpegQuality: jpegQuality,
+    );
+    return Isolate.run(() => _composeOnIsolate(request));
+  }
+}
+
+class _ComposeRequest {
+  const _ComposeRequest({
+    required this.template,
+    required this.photoPaths,
+    required this.outputPath,
+    this.backgroundPath,
+    this.overlayPath,
+    this.overlayAssetPaths = const {},
+    this.jpegQuality = 94,
+  });
+
+  final TemplateDefinition template;
+  final List<String> photoPaths;
+  final String outputPath;
+  final String? backgroundPath;
+  final String? overlayPath;
+  final Map<String, String> overlayAssetPaths;
+  final int jpegQuality;
+}
+
+Future<TemplateCompositionResult> _composeOnIsolate(_ComposeRequest req) async {
+    final template = req.template;
+    final photoPaths = req.photoPaths;
+    final outputPath = req.outputPath;
+    final backgroundPath = req.backgroundPath;
+    final overlayPath = req.overlayPath;
+    final overlayAssetPaths = req.overlayAssetPaths;
+    final jpegQuality = req.jpegQuality;
 
     final canvas = img.Image(
       width: template.canvasWidthPx,
@@ -116,56 +159,55 @@ class TemplateCompositionService {
     );
   }
 
-  Future<img.Image> _decode(String path) async {
-    final file = File(path);
-    if (!await file.exists()) {
-      throw FileSystemException('Template composition source not found', path);
-    }
-    final decoded = img.decodeImage(await file.readAsBytes());
-    if (decoded == null) {
-      throw FormatException('Unsupported or corrupt image: ${p.basename(path)}');
-    }
-    return decoded;
+Future<img.Image> _decode(String path) async {
+  final file = File(path);
+  if (!await file.exists()) {
+    throw FileSystemException('Template composition source not found', path);
   }
+  final decoded = img.decodeImage(await file.readAsBytes());
+  if (decoded == null) {
+    throw FormatException('Unsupported or corrupt image: ${p.basename(path)}');
+  }
+  return img.bakeOrientation(decoded);
+}
 
-  img.Image _fit(
-    img.Image source,
-    int targetWidth,
-    int targetHeight,
-    PhotoSlotFitMode mode,
-  ) {
-    final scale = mode == PhotoSlotFitMode.cover
-        ? (targetWidth / source.width > targetHeight / source.height
-            ? targetWidth / source.width
-            : targetHeight / source.height)
-        : (targetWidth / source.width < targetHeight / source.height
-            ? targetWidth / source.width
-            : targetHeight / source.height);
-    final resized = img.copyResize(
-      source,
-      width: (source.width * scale).round().clamp(1, 10000),
-      height: (source.height * scale).round().clamp(1, 10000),
-      interpolation: img.Interpolation.average,
-    );
-    if (mode == PhotoSlotFitMode.contain) {
-      final result = img.Image(width: targetWidth, height: targetHeight, numChannels: 4);
-      img.fill(result, color: img.ColorRgba8(0, 0, 0, 0));
-      img.compositeImage(
-        result,
-        resized,
-        dstX: (targetWidth - resized.width) ~/ 2,
-        dstY: (targetHeight - resized.height) ~/ 2,
-      );
-      return result;
-    }
-    final cropX = (resized.width - targetWidth) ~/ 2;
-    final cropY = (resized.height - targetHeight) ~/ 2;
-    return img.copyCrop(
+img.Image _fit(
+  img.Image source,
+  int targetWidth,
+  int targetHeight,
+  PhotoSlotFitMode mode,
+) {
+  final scale = mode == PhotoSlotFitMode.cover
+      ? (targetWidth / source.width > targetHeight / source.height
+          ? targetWidth / source.width
+          : targetHeight / source.height)
+      : (targetWidth / source.width < targetHeight / source.height
+          ? targetWidth / source.width
+          : targetHeight / source.height);
+  final resized = img.copyResize(
+    source,
+    width: (source.width * scale).round().clamp(1, 10000),
+    height: (source.height * scale).round().clamp(1, 10000),
+    interpolation: img.Interpolation.average,
+  );
+  if (mode == PhotoSlotFitMode.contain) {
+    final result = img.Image(width: targetWidth, height: targetHeight, numChannels: 4);
+    img.fill(result, color: img.ColorRgba8(0, 0, 0, 0));
+    img.compositeImage(
+      result,
       resized,
-      x: cropX,
-      y: cropY,
-      width: targetWidth,
-      height: targetHeight,
+      dstX: (targetWidth - resized.width) ~/ 2,
+      dstY: (targetHeight - resized.height) ~/ 2,
     );
+    return result;
   }
+  final cropX = (resized.width - targetWidth) ~/ 2;
+  final cropY = (resized.height - targetHeight) ~/ 2;
+  return img.copyCrop(
+    resized,
+    x: cropX,
+    y: cropY,
+    width: targetWidth,
+    height: targetHeight,
+  );
 }

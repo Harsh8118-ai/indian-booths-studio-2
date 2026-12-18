@@ -119,6 +119,29 @@ class EventController extends Notifier<EventsState> {
     }
   }
 
+  Future<void> updateEvent(StudioEvent event) async {
+    state = state.copyWith(isLoading: true, clearError: true);
+    try {
+      final repo = ref.read(eventRepositoryProvider);
+      await repo.updateEvent(event);
+      ref
+          .read(studioLoggerProvider)
+          .info('Events', 'Updated event "${event.name}" (${event.id}).');
+      await refresh();
+    } catch (error, stackTrace) {
+      ref.read(studioLoggerProvider).error(
+            'Events',
+            'Failed to update event.',
+            error: error,
+            stackTrace: stackTrace,
+          );
+      state = state.copyWith(
+        isLoading: false,
+        errorMessage: error.toString(),
+      );
+    }
+  }
+
   Future<void> archiveEvent(String eventId) async {
     state = state.copyWith(isLoading: true, clearError: true);
     try {

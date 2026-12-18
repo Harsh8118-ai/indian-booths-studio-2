@@ -80,4 +80,13 @@ class TemplateDefinition {
   final String? overlayAssetPath;
   final List<TemplateOverlayLayer> overlayLayers;
   final bool isBuiltin;
+
+  bool get isLandscape => canvasWidthPx > canvasHeightPx;
+
+  String get formatCategoryLabel {
+    if (printFormat == PrintFormat.strip2x6) {
+      return isLandscape ? '6×2" Horizontal' : '2×6" Strip';
+    }
+    return isLandscape ? '4×6" Landscape' : '4×6" Portrait';
+  }
 }

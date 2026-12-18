@@ -34,7 +34,7 @@ class _WelcomeScreenState extends ConsumerState<WelcomeScreen> {
   void dispose() { _attractTimer?.cancel(); super.dispose(); }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final event = ref.watch(eventControllerProvider).activeEvent;
     final auth = ref.watch(operatorAuthProvider);
     final settings = event?.settings;
@@ -79,12 +79,12 @@ class _WelcomeScreenState extends ConsumerState<WelcomeScreen> {
                       _ExperienceDetail(icon: Icons.print_outlined, label: 'PRINT', value: settings.printFormat.label, palette: palette),
                     ]))
                   else
-                    StudioCard(child: const Padding(padding: EdgeInsets.all(AppSpacing.md), child: Text('The booth is not configured yet. Please ask the event host to prepare the experience.', textAlign: TextAlign.center))),
+                    const StudioCard(child: Padding(padding: EdgeInsets.all(AppSpacing.md), child: Text('The booth is not configured yet. Please ask the event host to prepare the experience.', textAlign: TextAlign.center))),
                   const SizedBox(height: AppSpacing.xl),
                   SizedBox(width: compact ? double.infinity : 440, child: StudioButton(label: event == null ? 'Experience Coming Soon' : 'Start Your Photo Experience', icon: Icons.arrow_forward_rounded, largeKiosk: true, isExpanded: true, onPressed: event == null ? null : () => context.push(AppRoutes.guestReady))),
                   const SizedBox(height: AppSpacing.md),
                   Text('A LITTLE MOMENT. A LIFETIME OF MEMORIES.', textAlign: TextAlign.center, style: theme.textTheme.labelSmall?.copyWith(letterSpacing: 1.6, color: palette.muted)),
-                ])))),
+                ])))),),
                 Padding(padding: const EdgeInsets.all(AppSpacing.md), child: Text('Please ask the booth attendant if you need assistance.', style: theme.textTheme.bodySmall?.copyWith(color: palette.muted))),
               ]),
             ]);

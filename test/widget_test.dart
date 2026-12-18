@@ -65,11 +65,11 @@ void main() {
       );
 
       await tester.pump();
-      await pumpUntilFound(tester, find.text('Start Photo Experience'));
-      expect(find.text('Start Photo Experience'), findsOneWidget);
-      expect(find.text('Operator Access'), findsOneWidget);
+      await pumpUntilFound(tester, find.text('Experience Coming Soon'));
+      expect(find.text('Experience Coming Soon'), findsOneWidget);
+      expect(find.byTooltip('Operator access'), findsOneWidget);
 
-      await tester.tap(find.text('Operator Access'));
+      await tester.tap(find.byTooltip('Operator access'));
       await pumpUntilFound(tester, find.text('Create Local Operator PIN'));
       expect(find.text('Create Local Operator PIN'), findsOneWidget);
 
@@ -113,17 +113,21 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Delhi Tech Summit'), findsOneWidget);
 
+      await tester.ensureVisible(find.text('Application Settings'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Application Settings'));
       await pumpUntilFound(tester, find.text('Booth & System Configuration'));
       expect(find.text('Booth & System Configuration'), findsOneWidget);
 
       await tester.tap(find.byTooltip('Back to Dashboard'));
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Lock & Launch Welcome'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Lock & Launch Welcome'));
       await tester.pumpAndSettle();
 
       expect(find.text('Delhi Tech Summit'), findsWidgets);
-      expect(find.text('Start Photo Experience'), findsOneWidget);
+      expect(find.text('Start Your Photo Experience'), findsOneWidget);
     },
   );
 }

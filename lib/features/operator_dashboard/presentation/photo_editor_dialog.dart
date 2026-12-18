@@ -137,6 +137,11 @@ class _PhotoEditorDialogState extends ConsumerState<PhotoEditorDialog> {
             Directory.systemTemp.path,
             'ibs_recompose_${const Uuid().v4()}.jpg',
           );
+          final backgroundPath = await resolveTemplateBackgroundPath(
+            storage: storage,
+            eventId: widget.eventId,
+            template: template,
+          );
           final overlayPaths = await resolveTemplateOverlayPaths(
             storage: storage,
             eventId: widget.eventId,
@@ -146,6 +151,7 @@ class _PhotoEditorDialogState extends ConsumerState<PhotoEditorDialog> {
             template: template,
             photoPaths: photoPaths,
             outputPath: tempPath,
+            backgroundPath: backgroundPath,
             overlayAssetPaths: overlayPaths,
           );
           final compositionBytes = await File(composition.outputPath).readAsBytes();

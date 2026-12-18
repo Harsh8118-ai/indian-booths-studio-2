@@ -1,8 +1,8 @@
 import 'dart:io';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
@@ -438,20 +438,39 @@ class MediaStorageService implements StorageEngine {
     return total;
   }
 
+  static const MethodChannel _storageChannel =
+      MethodChannel('com.indianbooths.studio/storage');
+
   @override
   Future<StorageHealthReport> checkStorageHealth() async {
-    final usedBytes = await calculateTotalStudioBytes();
-    // Dart stdlib does not expose cross-platform free disk bytes without FFI/platform
-    // channels; return conservative placeholder until native disk-free query is wired.
-    const availableBytesFallback = 10 * 1024 * 1024 * 1024;
+    final root = await resolveStudioRoot();
+    final usedBytes = await _directoryByteSize(root);
+    int availableBytes = 10 * 1024 * 1024 * 1024;
+    if (Platform.isAndroid && rootDirectoryOverride == null) {
+      try {
+        final result = await _storageChannel.invokeMethod<int>(
+          'getAvailableBytes',
+          <String, Object>{'path': root.path},
+        );
+        if (result != null && result >= 0) {
+          availableBytes = result;
+        }
+      } catch (error) {
+        _logger.warning(
+          'Storage',
+          'Could not query Android StatFs available bytes; using fallback.',
+          error,
+        );
+      }
+    }
     final lowThresholdBytes = lowStorageWarningMb * 1024 * 1024;
     final criticalThresholdBytes = criticalStorageBlockMb * 1024 * 1024;
 
     return StorageHealthReport(
-      availableBytes: availableBytesFallback,
+      availableBytes: availableBytes,
       usedByStudioBytes: usedBytes,
-      isLowStorageWarning: availableBytesFallback < lowThresholdBytes,
-      isCriticalBlock: availableBytesFallback < criticalThresholdBytes,
+      isLowStorageWarning: availableBytes < lowThresholdBytes,
+      isCriticalBlock: availableBytes < criticalThresholdBytes,
     );
   }
 }

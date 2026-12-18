@@ -24,9 +24,18 @@ class AndroidOsSpoolerPrinterAdapter implements PrinterAdapter {
     final source = File(job.sourceFilePath);
     if (!await source.exists()) throw FileSystemException('Print source image does not exist', source.path);
     _emit(PrinterConnectionStatus.printing, 'Preparing print document.');
-    final image = pw.MemoryImage(await source.readAsBytes());
-    final width = job.format.widthPx / 300 * 72;
-    final height = job.format.heightPx / 300 * 72;
+    final imageBytes = await source.readAsBytes();
+    final image = pw.MemoryImage(imageBytes);
+    // Preserve the actual composition orientation (e.g., 1800×1200 landscape
+    // prints as 6×4", 1800×600 prints as 6×2", 600×1800 prints as 2×6").
+    final imgWidth = image.width;
+    final imgHeight = image.height;
+    final isLandscape =
+        imgWidth != null && imgHeight != null && imgWidth > imgHeight;
+    final baseShort = job.format == PrintFormat.strip2x6 ? 2.0 * 72 : 4.0 * 72;
+    const baseLong = 6.0 * 72;
+    final width = isLandscape ? baseLong : baseShort;
+    final height = isLandscape ? baseShort : baseLong;
     final document = pw.Document();
     for (var i = 0; i < job.copies; i++) { document.addPage(pw.Page(pageFormat: PdfPageFormat(width, height), margin: pw.EdgeInsets.zero, build: (_) => pw.Center(child: pw.Image(image, fit: pw.BoxFit.contain)))); }
     try {

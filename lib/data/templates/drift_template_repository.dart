@@ -23,8 +23,18 @@ class DriftTemplateRepository implements TemplateRepository {
 
   @override
   Future<void> saveForEvent(String eventId, TemplateDefinition template) async {
+    final existing = await (_database.select(_database.templates)
+          ..where((row) => row.id.equals(template.id)))
+        .getSingleOrNull();
+    if (existing != null && existing.eventId != null && existing.eventId != eventId) {
+      throw StateError(
+        'Template "${template.id}" already belongs to a different event.',
+      );
+    }
     final now = DateTime.now().toUtc();
     final templateJson = jsonEncode({
+      if (template.backgroundAssetPath != null)
+        'backgroundAssetPath': template.backgroundAssetPath,
       'slots': template.photoSlots.map((slot) => {
         'slotIndex': slot.slotIndex,
         'xPx': slot.xPx,
@@ -184,6 +194,7 @@ class DriftTemplateRepository implements TemplateRepository {
       dpi: row.dpi,
       photoSlots: slots,
       overlayLayers: overlays,
+      backgroundAssetPath: document['backgroundAssetPath'] as String?,
       eventId: row.eventId,
       isBuiltin: row.sourceType == 'builtin',
     );

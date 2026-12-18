@@ -29,7 +29,7 @@ class PrinterProfileRepository {
     if (name.isEmpty || identifier.isEmpty) throw ArgumentError('Printer name and identifier are required.');
     if (!['4x6', '2x6'].contains(paperSize)) throw ArgumentError('Unsupported paper size.');
     if (!['standard', 'auto', 'manual'].contains(cutMode)) throw ArgumentError('Unsupported cut mode.');
-    final now = DateTime.now().toUtc().millisecondsSinceEpoch;
+    final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
     await _db.transaction(() async {
       if (makeDefault) await _db.customStatement('UPDATE printer_settings SET is_default = 0, updated_at = ? WHERE is_default = 1', [now]);
       await _db.customStatement('INSERT INTO printer_settings (id, display_name, adapter_type, hardware_identifier, paper_size, cut_mode, color_profile, is_default, last_connected_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?) ON CONFLICT(id) DO UPDATE SET display_name = excluded.display_name, adapter_type = excluded.adapter_type, hardware_identifier = excluded.hardware_identifier, paper_size = excluded.paper_size, cut_mode = excluded.cut_mode, color_profile = excluded.color_profile, is_default = excluded.is_default, updated_at = excluded.updated_at', [id, name, adapterType, identifier, paperSize, cutMode, colorProfile, makeDefault ? 1 : 0, now, now]);
@@ -41,7 +41,7 @@ class PrinterProfileRepository {
   }
 
   Future<void> setDefault(String id) async {
-    final now = DateTime.now().toUtc().millisecondsSinceEpoch;
+    final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
     await _db.transaction(() async {
       final rows = await _db.customSelect('SELECT id FROM printer_settings WHERE id = ? LIMIT 1', variables: [Variable.withString(id)]).get();
       if (rows.isEmpty) throw StateError('Printer profile no longer exists.');
@@ -52,7 +52,7 @@ class PrinterProfileRepository {
   }
 
   Future<void> recordConnected(String id) async {
-    final now = DateTime.now().toUtc().millisecondsSinceEpoch;
+    final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
     await _db.customStatement('UPDATE printer_settings SET last_connected_at = ?, updated_at = ? WHERE id = ?', [now, now, id]);
   }
 
@@ -76,6 +76,13 @@ class PrinterProfileRepository {
     cutMode: row.read<String>('cut_mode'),
     colorProfile: row.readNullable<String>('color_profile'),
     isDefault: row.read<int>('is_default') == 1,
-    lastConnectedAt: row.readNullable<int>('last_connected_at') == null ? null : DateTime.fromMillisecondsSinceEpoch(row.read<int>('last_connected_at'), isUtc: true),
+    lastConnectedAt: row.readNullable<int>('last_connected_at') == null
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(
+            row.read<int>('last_connected_at') > 1000000000000
+                ? row.read<int>('last_connected_at')
+                : row.read<int>('last_connected_at') * 1000,
+            isUtc: true,
+          ),
   );
 }

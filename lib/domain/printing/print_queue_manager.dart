@@ -24,12 +24,12 @@ class PrintQueueManager {
   Future<PrintJob> enqueue({required String eventId, required String sessionId, required String relativeFilePath, required PrintFormat format, required int copies, required PrintApprovalMode approvalMode}) async {
     _validateCopies(copies);
     await _validateSource(eventId, sessionId, relativeFilePath);
-    final digest = sha256.convert(utf8.encode(relativeFilePath + '|' + format.name + '|' + copies.toString())).toString();
-    final key = eventId + ':' + sessionId + ':' + digest;
+    final digest = sha256.convert(utf8.encode('$relativeFilePath|${format.name}|$copies')).toString();
+    final key = '$eventId:$sessionId:$digest';
     final existing = await _findByKey(key);
     if (existing != null) return existing;
     final now = DateTime.now().toUtc();
-    final job = PrintJob(id: _uuid.v4(), eventId: eventId, sessionId: sessionId, idempotencyKey: key, sourceFilePath: relativeFilePath, format: format, copies: copies, status: approvalMode == PrintApprovalMode.guest ? PrintJobStatus.awaitingApproval : PrintJobStatus.pending, createdAt: now, updatedAt: now);
+    final job = PrintJob(id: _uuid.v4(), eventId: eventId, sessionId: sessionId, idempotencyKey: key, sourceFilePath: relativeFilePath, format: format, copies: copies, status: approvalMode == PrintApprovalMode.operator ? PrintJobStatus.awaitingApproval : PrintJobStatus.pending, createdAt: now, updatedAt: now);
     try { await _insert(job); return job; } on Exception { final raced = await _findByKey(key); if (raced != null) return raced; rethrow; }
   }
 
@@ -39,7 +39,7 @@ class PrintQueueManager {
     final count = copies ?? original.copies; _validateCopies(count);
     await _validateSource(original.eventId, original.sessionId, original.sourceFilePath);
     final now = DateTime.now().toUtc();
-    final job = PrintJob(id: _uuid.v4(), eventId: original.eventId, sessionId: original.sessionId, idempotencyKey: 'reprint:' + _uuid.v4(), sourceFilePath: original.sourceFilePath, format: original.format, copies: count, status: PrintJobStatus.pending, createdAt: now, updatedAt: now, isReprint: true);
+    final job = PrintJob(id: _uuid.v4(), eventId: original.eventId, sessionId: original.sessionId, idempotencyKey: 'reprint:${_uuid.v4()}', sourceFilePath: original.sourceFilePath, format: original.format, copies: count, status: PrintJobStatus.pending, createdAt: now, updatedAt: now, isReprint: true);
     await _insert(job); return job;
   }
 
@@ -49,7 +49,7 @@ class PrintQueueManager {
     final job = await _getJob(id, eventId: eventId);
     if (job.status != PrintJobStatus.failed) throw StateError('Only failed jobs can be retried.');
     if (job.retryCount >= maxManualRetries) throw StateError('Retry limit reached. Create a reprint after checking the printer.');
-    await _transition(id, eventId: eventId, from: [PrintJobStatus.failed], to: PrintJobStatus.pending, detail: 'Manually queued for retry (' + (job.retryCount + 1).toString() + '/3).', incrementRetry: true, clearError: true);
+    await _transition(id, eventId: eventId, from: [PrintJobStatus.failed], to: PrintJobStatus.pending, detail: 'Manually queued for retry (${job.retryCount + 1}/$maxManualRetries).', incrementRetry: true, clearError: true);
     return _getJob(id, eventId: eventId);
   }
 
@@ -70,7 +70,7 @@ class PrintQueueManager {
   Future<PrintJob?> _claimNext({String? eventId}) => _database.transaction<PrintJob?>(() async {
     final whereEvent = eventId == null ? '' : ' AND event_id = ?';
     final vars = <Variable>[Variable.withString(PrintJobStatus.pending.name), if (eventId != null) Variable.withString(eventId)];
-    final rows = await _database.customSelect('SELECT id, event_id FROM print_jobs WHERE status = ?' + whereEvent + ' ORDER BY created_at ASC LIMIT 1', variables: vars).get();
+    final rows = await _database.customSelect('SELECT id, event_id FROM print_jobs WHERE status = ?$whereEvent ORDER BY created_at ASC LIMIT 1', variables: vars).get();
     if (rows.isEmpty) return null;
     final id = rows.first.read<String>('id'); final owner = rows.first.read<String>('event_id');
     final changed = await _database.customUpdate('UPDATE print_jobs SET status = ?, status_detail = ?, updated_at = ? WHERE id = ? AND event_id = ? AND status = ?', variables: [Variable.withString(PrintJobStatus.processing.name), Variable.withString('Claimed by print worker.'), Variable.withInt(_now()), Variable.withString(id), Variable.withString(owner), Variable.withString(PrintJobStatus.pending.name)], updates: {_database.printJobs});
@@ -104,7 +104,7 @@ class PrintQueueManager {
 
   Future<void> _transition(String id, {required String eventId, required List<PrintJobStatus> from, required PrintJobStatus to, required String detail, bool incrementRetry = false, bool clearError = false}) async {
     final placeholders = List.filled(from.length, '?').join(', ');
-    final changed = await _database.customUpdate('UPDATE print_jobs SET status = ?, status_detail = ?, updated_at = ?, retry_count = retry_count + ?, error_message = CASE WHEN ? = 1 THEN NULL ELSE error_message END, completed_at = CASE WHEN ? IN (?, ?) THEN ? ELSE completed_at END WHERE id = ? AND event_id = ? AND status IN (' + placeholders + ')', variables: [Variable.withString(to.name), Variable.withString(detail), Variable.withInt(_now()), Variable.withInt(incrementRetry ? 1 : 0), Variable.withInt(clearError ? 1 : 0), Variable.withString(to.name), Variable.withString(PrintJobStatus.completed.name), Variable.withString(PrintJobStatus.cancelled.name), Variable.withInt(_now()), Variable.withString(id), Variable.withString(eventId), ...from.map((s) => Variable.withString(s.name))], updates: {_database.printJobs});
+    final changed = await _database.customUpdate('UPDATE print_jobs SET status = ?, status_detail = ?, updated_at = ?, retry_count = retry_count + ?, error_message = CASE WHEN ? = 1 THEN NULL ELSE error_message END, completed_at = CASE WHEN ? IN (?, ?) THEN ? ELSE completed_at END WHERE id = ? AND event_id = ? AND status IN ($placeholders)', variables: [Variable.withString(to.name), Variable.withString(detail), Variable.withInt(_now()), Variable.withInt(incrementRetry ? 1 : 0), Variable.withInt(clearError ? 1 : 0), Variable.withString(to.name), Variable.withString(PrintJobStatus.completed.name), Variable.withString(PrintJobStatus.cancelled.name), Variable.withInt(_now()), Variable.withString(id), Variable.withString(eventId), ...from.map((s) => Variable.withString(s.name))], updates: {_database.printJobs});
     if (changed != 1) throw StateError('Print job changed or no longer permits this action. Refresh the queue.');
   }
   Future<void> _finish(PrintJob job, PrintJobStatus status, {required String detail, String? error, bool incrementRetry = false}) async {
@@ -113,12 +113,13 @@ class PrintQueueManager {
   }
   Future<PrintJob?> _findByKey(String key) async { final rows = await _database.customSelect('SELECT * FROM print_jobs WHERE idempotency_key = ? LIMIT 1', variables: [Variable.withString(key)]).get(); return rows.isEmpty ? null : _fromRow(rows.first); }
   Future<PrintJob> _getJob(String id, {String? eventId}) async { final rows = await _database.customSelect(eventId == null ? 'SELECT * FROM print_jobs WHERE id = ? LIMIT 1' : 'SELECT * FROM print_jobs WHERE id = ? AND event_id = ? LIMIT 1', variables: [Variable.withString(id), if (eventId != null) Variable.withString(eventId)]).get(); if (rows.isEmpty) throw StateError('Print job not found in the selected event.'); return _fromRow(rows.first); }
-  Future<void> _insert(PrintJob job) async { await _database.customStatement('INSERT INTO print_jobs (id, event_id, session_id, idempotency_key, source_file_path, print_format, copies, status, status_detail, retry_count, error_message, is_reprint, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [job.id, job.eventId, job.sessionId, job.idempotencyKey, job.sourceFilePath, job.format.name, job.copies, job.status.name, job.statusDetail, job.retryCount, job.errorMessage, job.isReprint ? 1 : 0, job.createdAt.millisecondsSinceEpoch, job.updatedAt.millisecondsSinceEpoch]); }
-  int _now() => DateTime.now().toUtc().millisecondsSinceEpoch;
+  Future<void> _insert(PrintJob job) async { await _database.customStatement('INSERT INTO print_jobs (id, event_id, session_id, idempotency_key, source_file_path, print_format, copies, status, status_detail, retry_count, error_message, is_reprint, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [job.id, job.eventId, job.sessionId, job.idempotencyKey, job.sourceFilePath, job.format.name, job.copies, job.status.name, job.statusDetail, job.retryCount, job.errorMessage, job.isReprint ? 1 : 0, job.createdAt.millisecondsSinceEpoch ~/ 1000, job.updatedAt.millisecondsSinceEpoch ~/ 1000]); }
+  int _now() => DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
+  DateTime _fromDbEpoch(int raw) => DateTime.fromMillisecondsSinceEpoch(raw > 1000000000000 ? raw : raw * 1000, isUtc: true);
   void _validateCopies(int copies) { if (copies < 1 || copies > 10) throw ArgumentError.value(copies, 'copies', 'Must be between 1 and 10.'); }
   PrintJob _fromRow(QueryRow row) {
     final format = PrintFormat.values.firstWhere((v) => v.name == row.read<String>('print_format'), orElse: () => PrintFormat.standard4x6);
     final status = PrintJobStatus.values.firstWhere((v) => v.name == row.read<String>('status'), orElse: () => PrintJobStatus.failed);
-    return PrintJob(id: row.read<String>('id'), eventId: row.read<String>('event_id'), sessionId: row.read<String>('session_id'), idempotencyKey: row.read<String>('idempotency_key'), sourceFilePath: row.read<String>('source_file_path'), format: format, copies: row.read<int>('copies'), status: status, createdAt: DateTime.fromMillisecondsSinceEpoch(row.read<int>('created_at'), isUtc: true), updatedAt: DateTime.fromMillisecondsSinceEpoch(row.read<int>('updated_at'), isUtc: true), retryCount: row.read<int>('retry_count'), statusDetail: row.readNullable<String>('status_detail'), errorMessage: row.readNullable<String>('error_message'), isReprint: row.read<bool>('is_reprint'));
+    return PrintJob(id: row.read<String>('id'), eventId: row.read<String>('event_id'), sessionId: row.read<String>('session_id'), idempotencyKey: row.read<String>('idempotency_key'), sourceFilePath: row.read<String>('source_file_path'), format: format, copies: row.read<int>('copies'), status: status, createdAt: _fromDbEpoch(row.read<int>('created_at')), updatedAt: _fromDbEpoch(row.read<int>('updated_at')), retryCount: row.read<int>('retry_count'), statusDetail: row.readNullable<String>('status_detail'), errorMessage: row.readNullable<String>('error_message'), isReprint: row.read<bool>('is_reprint'));
   }
 }

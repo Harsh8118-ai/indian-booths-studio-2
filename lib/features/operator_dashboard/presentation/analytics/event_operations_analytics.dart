@@ -1,7 +1,7 @@
-import 'package:drift/drift.dart' show Variable;
+import 'package:drift/drift.dart' show QueryRow, Variable;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../app/providers/studio_providers.dart';
+import '../../../../app/providers/studio_providers.dart';
 
 class EventOperationsAnalytics {
   const EventOperationsAnalytics({
@@ -53,53 +53,53 @@ final eventOperationsAnalyticsProvider =
     FutureProvider.family<EventOperationsAnalytics, String>((ref, eventId) async {
   final db = ref.watch(studioDatabaseProvider);
   final sessionRows = await db.customSelect(
-    "SELECT COUNT(*) AS total, "
+    'SELECT COUNT(*) AS total, '
     "SUM(CASE WHEN state = 'completed' THEN 1 ELSE 0 END) AS completed, "
     "SUM(CASE WHEN state = 'interrupted' THEN 1 ELSE 0 END) AS interrupted, "
     "SUM(CASE WHEN state = 'abandoned' THEN 1 ELSE 0 END) AS abandoned, "
     "SUM(CASE WHEN state IN ('started','capturing','reviewing','composing') THEN 1 ELSE 0 END) AS active, "
     "AVG(CASE WHEN state = 'completed' AND completed_at IS NOT NULL "
-    "AND completed_at > started_at THEN (completed_at - started_at) / 60.0 END) AS avg_minutes "
-    "FROM sessions WHERE event_id = ?",
+    'AND completed_at > started_at THEN (completed_at - started_at) / 60.0 END) AS avg_minutes '
+    'FROM sessions WHERE event_id = ?',
     variables: [Variable.withString(eventId)],
   ).getSingle();
 
   final captureRows = await db.customSelect(
     "SELECT SUM(CASE WHEN media_type = 'photo' THEN 1 ELSE 0 END) AS photos, "
     "SUM(CASE WHEN media_type = 'video' THEN 1 ELSE 0 END) AS videos, "
-    "SUM(CASE WHEN is_retaken = 1 THEN 1 ELSE 0 END) AS retakes "
-    "FROM captures WHERE event_id = ?",
+    'SUM(CASE WHEN is_retaken = 1 THEN 1 ELSE 0 END) AS retakes '
+    'FROM captures WHERE event_id = ?',
     variables: [Variable.withString(eventId)],
   ).getSingle();
 
   final printRows = await db.customSelect(
-    "SELECT "
+    'SELECT '
     "SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed, "
     "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed, "
     "SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled, "
     "SUM(CASE WHEN status IN ('pending','processing','printing') THEN 1 ELSE 0 END) AS pending, "
     "SUM(CASE WHEN status = 'awaitingApproval' THEN 1 ELSE 0 END) AS awaiting, "
     "SUM(CASE WHEN status = 'needsVerification' THEN 1 ELSE 0 END) AS verification "
-    "FROM print_jobs WHERE event_id = ?",
+    'FROM print_jobs WHERE event_id = ?',
     variables: [Variable.withString(eventId)],
   ).getSingle();
 
   final sharingRows = await db.customSelect(
-    "SELECT COUNT(*) AS links, COALESCE(SUM(download_count), 0) AS downloads "
-    "FROM sharing_records WHERE event_id = ? AND revoked = 0",
+    'SELECT COUNT(*) AS links, COALESCE(SUM(download_count), 0) AS downloads '
+    'FROM sharing_records WHERE event_id = ? AND revoked = 0',
     variables: [Variable.withString(eventId)],
   ).getSingle();
 
   final integrityRows = await db.customSelect(
-    "SELECT COUNT(*) AS warnings FROM captures c "
-    "INNER JOIN sessions s ON s.id = c.session_id AND s.event_id = c.event_id "
-    "WHERE c.event_id = ? AND (c.byte_size <= 0 OR c.sequence_index < 0 "
+    'SELECT COUNT(*) AS warnings FROM captures c '
+    'INNER JOIN sessions s ON s.id = c.session_id AND s.event_id = c.event_id '
+    'WHERE c.event_id = ? AND (c.byte_size <= 0 OR c.sequence_index < 0 '
     "OR (c.is_selected = 1 AND c.media_type = 'photo' AND c.original_path = ''))",
     variables: [Variable.withString(eventId)],
   ).getSingle();
 
-  int value(dynamic row, String key) => row.read<int>(key);
-  final avg = sessionRows.read<double?>('avg_minutes');
+  int value(QueryRow row, String key) => row.readNullable<int>(key) ?? 0;
+  final avg = sessionRows.readNullable<double>('avg_minutes');
   return EventOperationsAnalytics(
     totalSessions: value(sessionRows, 'total'),
     completedSessions: value(sessionRows, 'completed'),

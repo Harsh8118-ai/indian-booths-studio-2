@@ -21,6 +21,7 @@ abstract final class AppRoutes {
   static const String operatorEvents = '/operator/events';
   static const String operatorSettings = '/operator/settings';
   static const String guestReady = '/guest/ready';
+  static const String guestCapture = '/guest/capture';
   static const String operatorCapture = '/operator/capture';
   static const String operatorSlideshow = '/operator/slideshow';
 }
@@ -90,8 +91,12 @@ final appRouterProvider = Provider<GoRouter>((ref) {
         builder: (context, state) => const GuestReadyScreen(),
       ),
       GoRoute(
+        path: AppRoutes.guestCapture,
+        builder: (context, state) => const CaptureScreen(isGuestMode: true),
+      ),
+      GoRoute(
         path: AppRoutes.operatorCapture,
-        builder: (context, state) => const CaptureScreen(),
+        builder: (context, state) => const CaptureScreen(isGuestMode: false),
       ),
       GoRoute(
         path: AppRoutes.operatorSlideshow,

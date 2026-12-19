@@ -19,8 +19,12 @@ import '../../../app/providers/studio_providers.dart';
 import '../../../app/router/app_router.dart';
 import '../../../core/design_system/app_colors.dart';
 import '../../../core/design_system/app_spacing.dart';
+import '../../../core/logging/studio_logger.dart';
 import '../../../core/storage/media_storage_service.dart';
 import '../../../domain/camera/camera_driver.dart';
+import '../../../domain/capture/capture_models.dart';
+import '../../../domain/capture/capture_shutdown_coordinator.dart';
+import '../../../domain/capture/session_lifecycle_manager.dart';
 import '../../../domain/events/event_models.dart';
 import '../../../hardware/camera/mobile_camera_driver.dart';
 import '../../events/application/event_controller.dart';
@@ -63,10 +67,14 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
   bool _audioPermissionDenied = false;
   String? _cameraWarning;
   StoredMediaFile? _savedVideo;
-  bool _videoInterrupted = false;
+  VideoRecordingOutcome? _videoOutcome;
+  String? _videoDiagnosticDetail;
+  VideoRecoveryRecord? _recoveredVideoSession;
   CameraQualityPreset _selectedQualityPreset = CameraQualityPreset.veryHigh;
   StreamSubscription<CameraHealthSnapshot>? _cameraStatusSub;
-  Future<void>? _lifecycleFinalizingFuture;
+  final CaptureShutdownCoordinator _shutdownCoordinator =
+      CaptureShutdownCoordinator();
+  bool _isDisposed = false;
   bool _autoSequenceActive = false;
   bool _showFlash = false;
   String _sequencePrompt = 'Look at the camera and get ready to pose';
@@ -123,7 +131,9 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
     });
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await _restoreRequestedSession();
-      if (mounted) await _connectCamera();
+      if (mounted && _recoveredVideoSession == null) {
+        await _connectCamera();
+      }
     });
   }
 
@@ -134,8 +144,9 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         state == AppLifecycleState.detached) {
       unawaited(_handleLifecyclePause());
     } else if (state == AppLifecycleState.resumed &&
+        _recoveredVideoSession == null &&
         _selectedCamera != null &&
-        _lifecycleFinalizingFuture == null &&
+        !_shutdownCoordinator.isShuttingDown &&
         !_recording &&
         !_stoppingRecording &&
         !_capturing) {
@@ -182,45 +193,89 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
     return !_countdownCancelled && mounted;
   }
 
-  Future<void> _handleLifecyclePause() {
-    if (_lifecycleFinalizingFuture != null) return _lifecycleFinalizingFuture!;
-    final future = () async {
-      _cancelCountdown();
-      _recordingTickTimer?.cancel();
-      _recordingTickTimer = null;
-      _maxRecordingTimer?.cancel();
-      _maxRecordingTimer = null;
+  Future<void> _handleLifecyclePause({
+    MobileCameraDriver? capturedDriver,
+    StudioEvent? capturedEvent,
+    String? capturedSessionId,
+    bool? capturedSessionPersisted,
+    bool fromDispose = false,
+  }) {
+    final driver = capturedDriver ?? _driver;
+    final event =
+        capturedEvent ?? ref.read(eventControllerProvider).activeEvent;
+    final sessionId = capturedSessionId ?? _sessionId;
+    final sessionPersisted = capturedSessionPersisted ?? _sessionPersisted;
+    final lifecycle = ref.read(sessionLifecycleManagerProvider);
+    final logger = ref.read(studioLoggerProvider);
+    final wasRecording = _recording || driver.isRecordingVideo;
 
-      final event = ref.read(eventControllerProvider).activeEvent;
-      if ((_recording || _driver.isRecordingVideo) &&
-          event != null &&
-          _sessionId != null) {
-        await _stopVideoRecording(event, interrupted: true);
-      }
+    _cancelCountdown();
+    _recordingTickTimer?.cancel();
+    _recordingTickTimer = null;
+    _maxRecordingTimer?.cancel();
+    _maxRecordingTimer = null;
 
-      try {
-        await _driver.disconnect(abortActiveRecording: true);
-      } catch (_) {}
-    }();
-    _lifecycleFinalizingFuture = future;
-    future.whenComplete(() {
-      if (identical(_lifecycleFinalizingFuture, future)) {
-        _lifecycleFinalizingFuture = null;
-      }
-    });
-    return future;
+    return _shutdownCoordinator.coordinateShutdown(
+      isRecording: wasRecording,
+      driver: driver,
+      finalizeRecording: () async {
+        if (event == null || sessionId == null) {
+          logger.error(
+            'Capture',
+            'Active video recording detected during ${fromDispose ? 'dispose' : 'lifecycle pause'} without event/session context.',
+          );
+          return VideoRecordingOutcome.unrecoverableFailed;
+        }
+        return _stopVideoRecording(
+          event,
+          interrupted: true,
+          capturedDriver: driver,
+          capturedLifecycle: lifecycle,
+          capturedLogger: logger,
+          capturedSessionId: sessionId,
+          capturedSessionPersisted: sessionPersisted,
+        );
+      },
+      onDisconnectBlocked: (diagnostic) async {
+        logger.error(
+          'Capture',
+          'Camera disconnect deferred because recording could not be finalised safely (${fromDispose ? 'dispose' : 'lifecycle pause'}): $diagnostic',
+        );
+        if (sessionPersisted && event != null && sessionId != null) {
+          try {
+            await lifecycle.markInterrupted(
+              eventId: event.id,
+              sessionId: sessionId,
+            );
+          } catch (_) {}
+        }
+      },
+    );
   }
 
   @override
   void dispose() {
+    _isDisposed = true;
     WidgetsBinding.instance.removeObserver(this);
     _cameraStatusSub?.cancel();
     _cancelCountdown();
     _recordingTickTimer?.cancel();
     _maxRecordingTimer?.cancel();
     _completionTimer?.cancel();
+    // Capture references before super.dispose() so shutdown never reads ref
+    // after teardown and never silently aborts an active recording.
+    final driver = _driver;
+    final event = ref.read(eventControllerProvider).activeEvent;
+    final sessionId = _sessionId;
+    final sessionPersisted = _sessionPersisted;
     unawaited(
-      _driver.disconnect(abortActiveRecording: true).catchError((_) {}),
+      _handleLifecyclePause(
+        capturedDriver: driver,
+        capturedEvent: event,
+        capturedSessionId: sessionId,
+        capturedSessionPersisted: sessionPersisted,
+        fromDispose: true,
+      ),
     );
     super.dispose();
   }
@@ -248,7 +303,7 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       final db = ref.read(studioDatabaseProvider);
       final sessionRows = await db
           .customSelect(
-            'SELECT id, event_id, template_id, target_shot_count, state, final_composition_path FROM sessions WHERE id = ? AND event_id = ? AND state = ? LIMIT 1',
+            'SELECT id, event_id, session_type, template_id, target_shot_count, state, final_composition_path FROM sessions WHERE id = ? AND event_id = ? AND state = ? LIMIT 1',
             variables: [
               Variable.withString(requestedId),
               Variable.withString(event.id),
@@ -256,11 +311,30 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
             ],
           )
           .get();
-      if (sessionRows.isEmpty)
+      if (sessionRows.isEmpty) {
         throw StateError(
           'This interrupted session is no longer available in the active event.',
         );
+      }
       final session = sessionRows.single;
+      if (session.read<String>('session_type') == 'video') {
+        final record = await ref
+            .read(sessionLifecycleManagerProvider)
+            .getInterruptedVideoSession(
+              eventId: event.id,
+              sessionId: requestedId,
+            );
+        if (!mounted) return;
+        setState(() {
+          _sessionId = requestedId;
+          _sessionPersisted = true;
+          _recoveredVideoSession = record;
+          _videoOutcome = record.outcome;
+          _restoringSession = false;
+          _error = null;
+        });
+        return;
+      }
       final targetCount = session.read<int>('target_shot_count');
       final templateId = session.readNullable<String>('template_id');
       if (templateId == null)
@@ -670,8 +744,233 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
     if (mounted) context.go(AppRoutes.welcome);
   }
 
+  Widget _buildInterruptedVideoReview(
+    StudioEvent event,
+    VideoRecoveryRecord record,
+  ) {
+    final canApprove = record.canApprove;
+    final sizeLabel = record.hasSavedClip
+        ? '${(record.byteSize / (1024 * 1024)).toStringAsFixed(2)} MB'
+        : 'No clip persisted';
+    final dimsLabel = record.widthPx > 0 && record.heightPx > 0
+        ? '${record.widthPx}×${record.heightPx} (preview dimensions recorded)'
+        : 'Dimensions unavailable';
+    return SafeArea(
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(AppSpacing.lg),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 640),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Icon(
+                  canApprove
+                      ? Icons.video_file_outlined
+                      : Icons.error_outline_rounded,
+                  color: canApprove
+                      ? const Color(0xFFE0B45A)
+                      : Colors.redAccent.shade100,
+                  size: 64,
+                ),
+                const SizedBox(height: AppSpacing.md),
+                Text(
+                  canApprove
+                      ? 'Interrupted Video — Clip Preserved'
+                      : 'Interrupted Video — Clip Unavailable',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 26,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                Text(
+                  canApprove
+                      ? 'This video recording was interrupted, and the saved clip passed byte-size and checksum verification inside this event workspace. In-app video playback is scheduled for Batch 2.'
+                      : (record.mediaIssue ??
+                            'No recoverable video clip was saved for this session.'),
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.white70, fontSize: 15),
+                ),
+                const SizedBox(height: AppSpacing.lg),
+                Container(
+                  padding: const EdgeInsets.all(AppSpacing.md),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Session: ${record.sessionId}',
+                        style: const TextStyle(color: Colors.white70),
+                      ),
+                      const SizedBox(height: AppSpacing.xs),
+                      Text(
+                        'Status: ${record.outcome.label}',
+                        style: const TextStyle(color: Colors.white),
+                      ),
+                      const SizedBox(height: AppSpacing.xs),
+                      Text(
+                        'File size: $sizeLabel',
+                        style: const TextStyle(color: Colors.white70),
+                      ),
+                      const SizedBox(height: AppSpacing.xs),
+                      Text(
+                        'Resolution: $dimsLabel',
+                        style: const TextStyle(color: Colors.white70),
+                      ),
+                      if (record.clipRelativePath != null) ...[
+                        const SizedBox(height: AppSpacing.xs),
+                        SelectableText(
+                          'Path: ${record.clipRelativePath}',
+                          style: const TextStyle(
+                            color: Colors.white54,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (_error != null) ...[
+                  const SizedBox(height: AppSpacing.md),
+                  Text(
+                    _error!,
+                    style: TextStyle(color: Colors.redAccent.shade100),
+                  ),
+                ],
+                const SizedBox(height: AppSpacing.xl),
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: AppSpacing.sm,
+                  runSpacing: AppSpacing.sm,
+                  children: [
+                    if (canApprove)
+                      FilledButton.icon(
+                        onPressed: () async {
+                          try {
+                            await ref
+                                .read(sessionLifecycleManagerProvider)
+                                .markVideoSessionReviewed(
+                                  eventId: event.id,
+                                  sessionId: record.sessionId,
+                                );
+                            if (mounted) {
+                              context.go(AppRoutes.operatorDashboard);
+                            }
+                          } catch (error) {
+                            if (mounted) {
+                              setState(() => _error = error.toString());
+                            }
+                          }
+                        },
+                        icon: const Icon(Icons.check_circle_outline),
+                        label: const Text('Approve & Mark Complete'),
+                      ),
+                    if (canApprove && event.settings.qrSharingEnabled)
+                      OutlinedButton.icon(
+                        onPressed: _sharing
+                            ? null
+                            : () async {
+                                setState(() => _sharing = true);
+                                try {
+                                  final url = await ref
+                                      .read(localShareServerProvider)
+                                      .createShare(
+                                        eventId: event.id,
+                                        sessionId: record.sessionId,
+                                        relativeFilePath:
+                                            record.clipRelativePath!,
+                                        lifetime: Duration(
+                                          minutes: event
+                                              .settings
+                                              .qrExpiryMinutes
+                                              .clamp(1, 1440),
+                                        ),
+                                      );
+                                  if (!mounted) return;
+                                  await showDialog<void>(
+                                    context: context,
+                                    builder: (dialogContext) => AlertDialog(
+                                      title: const Text('Scan to Get Video'),
+                                      content: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          QrImageView(data: url, size: 220),
+                                          const SizedBox(height: AppSpacing.sm),
+                                          SelectableText(
+                                            url,
+                                            textAlign: TextAlign.center,
+                                          ),
+                                        ],
+                                      ),
+                                      actions: [
+                                        TextButton(
+                                          onPressed: () =>
+                                              Navigator.of(dialogContext).pop(),
+                                          child: const Text('Close'),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                } catch (error) {
+                                  if (mounted) {
+                                    setState(() => _error = error.toString());
+                                  }
+                                } finally {
+                                  if (mounted) setState(() => _sharing = false);
+                                }
+                              },
+                        icon: const Icon(Icons.qr_code_2),
+                        label: const Text('Share Video QR'),
+                      ),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        try {
+                          await ref
+                              .read(sessionLifecycleManagerProvider)
+                              .archiveInterruptedSession(
+                                eventId: event.id,
+                                sessionId: record.sessionId,
+                              );
+                          if (mounted) {
+                            context.go(AppRoutes.operatorDashboard);
+                          }
+                        } catch (error) {
+                          if (mounted) {
+                            setState(() => _error = error.toString());
+                          }
+                        }
+                      },
+                      icon: const Icon(Icons.archive_outlined),
+                      label: const Text('Archive Record'),
+                    ),
+                    TextButton.icon(
+                      onPressed: () => context.go(AppRoutes.operatorDashboard),
+                      icon: const Icon(Icons.arrow_back),
+                      label: const Text('Back to Dashboard'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildCompletion(StudioEvent event) {
-    final isVideo = _savedVideo != null;
+    final isVideo =
+        _savedVideo != null &&
+        _videoOutcome != VideoRecordingOutcome.unrecoverableFailed;
+    final isInterruptedSaved =
+        _videoOutcome == VideoRecordingOutcome.interruptedSaved;
     return SafeArea(
       child: Center(
         child: SingleChildScrollView(
@@ -682,17 +981,17 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
               mainAxisSize: MainAxisSize.min,
               children: [
                 Icon(
-                  _videoInterrupted
+                  isInterruptedSaved
                       ? Icons.warning_amber_rounded
                       : Icons.check_circle_rounded,
-                  color: _videoInterrupted
+                  color: isInterruptedSaved
                       ? const Color(0xFFE0B45A)
                       : const Color(0xFF83B78C),
                   size: 76,
                 ),
                 const SizedBox(height: AppSpacing.md),
                 Text(
-                  _videoInterrupted ? 'Clip Saved for Recovery' : 'Thank you!',
+                  isInterruptedSaved ? 'Clip Saved for Recovery' : 'Thank you!',
                   style: const TextStyle(
                     color: Colors.white,
                     fontSize: 32,
@@ -702,9 +1001,9 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
                 const SizedBox(height: AppSpacing.sm),
                 Text(
                   isVideo
-                      ? (_videoInterrupted
-                            ? 'Recording was interrupted and the partial video clip was safely saved under this event.'
-                            : 'Your video clip has been saved offline inside this event workspace.')
+                      ? (isInterruptedSaved
+                            ? 'Recording was interrupted and the partial video clip was verified and saved under this event.'
+                            : 'Your video clip has been finalised and saved offline inside this event workspace.')
                       : 'Your photo experience is complete. Your photos have been saved.',
                   textAlign: TextAlign.center,
                   style: const TextStyle(color: Colors.white70, fontSize: 16),
@@ -771,7 +1070,8 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
     setState(() {
       _error = null;
       _savedVideo = null;
-      _videoInterrupted = false;
+      _videoOutcome = null;
+      _videoDiagnosticDetail = null;
       _recordingElapsedSeconds = 0;
       _sequencePrompt = 'Get ready to record your video!';
     });
@@ -831,17 +1131,30 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
     }
   }
 
-  Future<void> _stopVideoRecording(
+  Future<VideoRecordingOutcome> _stopVideoRecording(
     StudioEvent event, {
     required bool interrupted,
+    MobileCameraDriver? capturedDriver,
+    SessionLifecycleManager? capturedLifecycle,
+    StudioLogger? capturedLogger,
+    String? capturedSessionId,
+    bool? capturedSessionPersisted,
   }) async {
-    if ((!_recording && !_driver.isRecordingVideo) || _stoppingRecording)
-      return;
+    final driver = capturedDriver ?? _driver;
+    final lifecycle =
+        capturedLifecycle ?? ref.read(sessionLifecycleManagerProvider);
+    final logger = capturedLogger ?? ref.read(studioLoggerProvider);
+    final sessionId = capturedSessionId ?? _sessionId;
+    final sessionPersisted = capturedSessionPersisted ?? _sessionPersisted;
+
+    if ((!_recording && !driver.isRecordingVideo) || _stoppingRecording) {
+      return _videoOutcome ?? VideoRecordingOutcome.unrecoverableFailed;
+    }
     _recordingTickTimer?.cancel();
     _recordingTickTimer = null;
     _maxRecordingTimer?.cancel();
     _maxRecordingTimer = null;
-    if (mounted) {
+    if (mounted && !_isDisposed) {
       setState(() {
         _stoppingRecording = true;
         _sequencePrompt = 'Finalizing video clip…';
@@ -855,57 +1168,72 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       'ibs_video_${_uuid.v4()}.mp4',
     );
     try {
-      await _driver.stopVideoRecording(outputPath: tempPath);
+      if (sessionId == null) {
+        throw StateError('Missing session ID for active video recording.');
+      }
+      await driver.stopVideoRecording(outputPath: tempPath);
       final file = File(tempPath);
       final bytes = await file.readAsBytes();
       if (bytes.isEmpty) {
         throw const MediaStorageException('Recorded video file is empty.');
       }
-      final snap = _driver.currentSnapshot;
-      final saved = await ref
-          .read(sessionLifecycleManagerProvider)
-          .recordVideoCapture(
-            eventId: event.id,
-            sessionId: _sessionId!,
-            bytes: bytes,
-            finalSessionState: interrupted ? 'interrupted' : 'completed',
-            widthPx: snap.previewWidthPx ?? 0,
-            heightPx: snap.previewHeightPx ?? 0,
-          );
-      if (!mounted) return;
-      setState(() {
-        _savedVideo = saved.media;
-        _videoInterrupted = interrupted;
-        _recording = false;
-        _stoppingRecording = false;
-        _showCompletion = true;
-        _sequencePrompt = interrupted
-            ? 'Recording interrupted; clip saved for recovery.'
-            : 'Video saved!';
-      });
-      _completionTimer?.cancel();
-      _completionTimer = Timer(const Duration(seconds: 30), _returnToWelcome);
+      final snap = driver.currentSnapshot;
+      final saved = await lifecycle.recordVideoCapture(
+        eventId: event.id,
+        sessionId: sessionId,
+        bytes: bytes,
+        finalSessionState: interrupted ? 'interrupted' : 'completed',
+        widthPx: snap.previewWidthPx ?? 0,
+        heightPx: snap.previewHeightPx ?? 0,
+      );
+      final outcome = interrupted
+          ? VideoRecordingOutcome.interruptedSaved
+          : VideoRecordingOutcome.finalized;
+      _recording = false;
+      _stoppingRecording = false;
+      _savedVideo = saved.media;
+      _videoOutcome = outcome;
+      _videoDiagnosticDetail = null;
+      if (mounted && !_isDisposed) {
+        setState(() {
+          _showCompletion = true;
+          _sequencePrompt = interrupted
+              ? 'Recording interrupted; clip saved for recovery.'
+              : 'Video saved!';
+        });
+        _completionTimer?.cancel();
+        _completionTimer = Timer(const Duration(seconds: 30), _returnToWelcome);
+      }
+      return outcome;
     } catch (error) {
-      if (_sessionPersisted && _sessionId != null) {
+      final diagnostic = error.toString();
+      logger.error(
+        'Capture',
+        'Video recording failed and clip was NOT saved (session: $sessionId): $diagnostic',
+        error,
+      );
+      if (sessionPersisted && sessionId != null) {
         try {
-          await ref
-              .read(sessionLifecycleManagerProvider)
-              .markInterrupted(eventId: event.id, sessionId: _sessionId!);
+          await lifecycle.markInterrupted(
+            eventId: event.id,
+            sessionId: sessionId,
+          );
         } catch (_) {}
       }
-      if (mounted) {
+      _recording = false;
+      _stoppingRecording = false;
+      _savedVideo = null;
+      _videoOutcome = VideoRecordingOutcome.unrecoverableFailed;
+      _videoDiagnosticDetail = diagnostic;
+      if (mounted && !_isDisposed) {
         setState(() {
-          _recording = false;
-          _stoppingRecording = false;
-          _videoInterrupted = true;
+          _showCompletion = false;
           _error =
-              'Video could not be saved cleanly (session marked interrupted): $error';
-          _sequencePrompt = 'Recording interrupted.';
+              'Video clip was NOT saved. Session marked interrupted for operator review. Diagnostic: $_videoDiagnosticDetail';
+          _sequencePrompt = 'Recording failed — clip not saved.';
         });
-      } else {
-        _recording = false;
-        _stoppingRecording = false;
       }
+      return VideoRecordingOutcome.unrecoverableFailed;
     } finally {
       final temp = File(tempPath);
       if (await temp.exists()) {
@@ -1093,7 +1421,9 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
     _compositionRelativePath = null;
     _originalCompositionPath = null;
     _savedVideo = null;
-    _videoInterrupted = false;
+    _videoOutcome = null;
+    _videoDiagnosticDetail = null;
+    _recoveredVideoSession = null;
     _recording = false;
     _stoppingRecording = false;
     _recordingElapsedSeconds = 0;
@@ -1815,7 +2145,10 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
                   style: TextStyle(color: Colors.white),
                 ),
               )
-            : _showCompletion
+            : _recoveredVideoSession != null
+            ? _buildInterruptedVideoReview(event, _recoveredVideoSession!)
+            : _showCompletion &&
+                  _videoOutcome != VideoRecordingOutcome.unrecoverableFailed
             ? _buildCompletion(event)
             : _compositionPath != null && _photos.length >= target
             ? _buildGuestReview(event)

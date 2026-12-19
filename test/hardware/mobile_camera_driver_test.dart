@@ -203,12 +203,15 @@ const _verifiedRearProbed = ProbedCameraHardware(
   supportsPhoto: true,
   supportsVideo: true,
   supportsFlash: true,
-  supportsTorch: true,
+  supportsTorch: false,
+  torchVerified: false,
   supportsTapToFocus: true,
   supportsExposurePoint: true,
   supportsQualitySelection: true,
   maxPhotoShortEdgePx: 1080,
   maxVideoShortEdgePx: 1080,
+  supportedPhotoShortEdges: [720, 1080],
+  supportedVideoShortEdges: [720, 1080],
 );
 
 void main() {
@@ -548,5 +551,80 @@ void main() {
     await driver.disconnect(abortActiveRecording: true);
     expect(driver.isRecordingVideo, isFalse);
     expect(driver.currentSnapshot.status, CameraConnectionStatus.disconnected);
+  });
+
+  test('does not infer torch support from flash availability and stays conservative on resolution tiers', () async {
+    const probed = ProbedCameraHardware(
+      verified: true,
+      supportsPhoto: true,
+      supportsVideo: true,
+      supportsFlash: true,
+      // Simulates FLASH_INFO_AVAILABLE=true without independent torch proof.
+      supportsTorch: true,
+      torchVerified: false,
+      supportsTapToFocus: true,
+      supportsExposurePoint: true,
+      supportsQualitySelection: true,
+      maxPhotoShortEdgePx: 2160,
+      maxVideoShortEdgePx: 2160,
+      // Deliberately omits 1080 to confirm no intermediate tier is guessed.
+      supportedPhotoShortEdges: [720, 2160],
+      supportedVideoShortEdges: [720, 2160],
+    );
+    final backend = _FakeCameraBackend(
+      cameras: const [_rearCamera],
+      probed: const {'0': probed},
+    );
+    final driver = MobileCameraDriver(
+      backend: backend,
+      storageEngine: _FakeStorageEngine(),
+    );
+    addTearDown(driver.dispose);
+
+    final devices = await driver.discoverCameras();
+    await driver.connect(
+      devices.single,
+      qualityPreset: CameraQualityPreset.high,
+    );
+
+    expect(driver.capabilities.supportsFlash, isTrue);
+    expect(driver.capabilities.torchVerified, isFalse);
+    expect(driver.capabilities.supportsTorch, isFalse);
+    expect(driver.capabilities.runtimeTested, isFalse);
+    expect(
+      driver.capabilities.supportedPresets,
+      equals([
+        CameraQualityPreset.standard,
+        CameraQualityPreset.veryHigh,
+        CameraQualityPreset.max,
+      ]),
+    );
+    expect(
+      driver.currentSnapshot.warningMessage,
+      contains('not been runtime-tested'),
+    );
+
+    // Without explicit short-edge lists, max edge alone must not invent tiers.
+    const maxOnly = ProbedCameraHardware(
+      verified: true,
+      supportsPhoto: true,
+      supportsVideo: true,
+      maxPhotoShortEdgePx: 2160,
+      maxVideoShortEdgePx: 2160,
+      supportsQualitySelection: true,
+    );
+    final maxOnlyDriver = MobileCameraDriver(
+      backend: _FakeCameraBackend(
+        cameras: const [_rearCamera],
+        probed: const {'0': maxOnly},
+      ),
+      storageEngine: _FakeStorageEngine(),
+    );
+    addTearDown(maxOnlyDriver.dispose);
+
+    final d2 = await maxOnlyDriver.discoverCameras();
+    await maxOnlyDriver.connect(d2.single);
+    expect(maxOnlyDriver.capabilities.supportedPresets, isEmpty);
+    expect(maxOnlyDriver.capabilities.supportsQualitySelection, isFalse);
   });
 }

@@ -13,6 +13,9 @@ enum CameraConnectionStatus {
 
 enum StudioFlashMode { off, auto, always, torch }
 
+/// Requested quality target tiers for Flutter's camera backend.
+/// These are requests only — not guaranteed output resolutions. Always verify
+/// actual captured dimensions from the saved media file.
 enum CameraQualityPreset {
   standard('720p target', 720),
   high('1080p target', 1080),
@@ -52,9 +55,13 @@ class CameraPermissionDeniedException implements Exception {
 /// Hardware capabilities exposed honestly by the active camera adapter.
 /// UI controls must consult this before showing zoom, flash, exposure, or video.
 /// Unverified capabilities default to `false` rather than being guessed.
+/// Probed metadata does NOT guarantee runtime compatibility until physically
+/// tested ([runtimeTested]).
 class CameraCapabilities {
   const CameraCapabilities({
     this.capabilitiesVerified = false,
+    this.runtimeTested = false,
+    this.torchVerified = false,
     this.supportsPhoto = false,
     this.supportsVideo = false,
     this.supportsZoom = false,
@@ -73,7 +80,15 @@ class CameraCapabilities {
     this.maxVideoShortEdgePx,
   });
 
+  /// Whether hardware metadata was read from the platform camera API.
   final bool capabilitiesVerified;
+
+  /// Whether capabilities have been physically exercised and confirmed at runtime.
+  final bool runtimeTested;
+
+  /// Whether continuous torch mode has been independently verified (never inferred
+  /// solely from `FLASH_INFO_AVAILABLE`).
+  final bool torchVerified;
   final bool supportsPhoto;
   final bool supportsVideo;
   final bool supportsZoom;

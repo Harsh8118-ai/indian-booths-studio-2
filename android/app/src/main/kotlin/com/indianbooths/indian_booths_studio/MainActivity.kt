@@ -55,21 +55,29 @@ class MainActivity : FlutterActivity() {
                     val videoSizes = streamMap?.getOutputSizes(MediaRecorder::class.java)
                     val supportsPhoto = jpegSizes != null && jpegSizes.isNotEmpty()
                     val supportsVideo = videoSizes != null && videoSizes.isNotEmpty()
-                    val supportedVideoHeights = videoSizes?.map { minOf(it.width, it.height) }?.toSet() ?: emptySet()
-                    val supportedPhotoHeights = jpegSizes?.map { minOf(it.width, it.height) }?.toSet() ?: emptySet()
-                    val availableHeights = supportedPhotoHeights
+                    val supportedVideoHeights =
+                        videoSizes?.map { minOf(it.width, it.height) }?.toSortedSet()?.toList()
+                            ?: emptyList()
+                    val supportedPhotoHeights =
+                        jpegSizes?.map { minOf(it.width, it.height) }?.toSortedSet()?.toList()
+                            ?: emptyList()
                     result.success(
                         mapOf(
                             "verified" to true,
                             "supportsPhoto" to supportsPhoto,
                             "supportsVideo" to supportsVideo,
                             "supportsFlash" to hasFlash,
-                            "supportsTorch" to hasFlash,
+                            // FLASH_INFO_AVAILABLE confirms a flash unit exists, NOT that continuous
+                            // torch mode works reliably across OEM Camera2/CameraX implementations.
+                            "supportsTorch" to false,
+                            "torchVerified" to false,
                             "supportsTapToFocus" to supportsTapToFocus,
                             "supportsExposurePoint" to (maxAeRegions > 0),
-                            "supportsQualitySelection" to (availableHeights.size > 1),
+                            "supportsQualitySelection" to (supportedPhotoHeights.size > 1),
                             "maxPhotoHeight" to (supportedPhotoHeights.maxOrNull() ?: 0),
                             "maxVideoHeight" to (supportedVideoHeights.maxOrNull() ?: 0),
+                            "supportedPhotoShortEdges" to supportedPhotoHeights,
+                            "supportedVideoShortEdges" to supportedVideoHeights,
                         )
                     )
                 } catch (e: Exception) {

@@ -8,6 +8,7 @@ import 'package:indian_booths_studio/data/database/studio_database.dart'
     show StudioDatabase;
 import 'package:indian_booths_studio/data/events/drift_event_repository.dart';
 import 'package:indian_booths_studio/data/templates/drift_template_repository.dart';
+import 'package:indian_booths_studio/domain/capture/capture_models.dart';
 import 'package:indian_booths_studio/domain/capture/session_lifecycle_manager.dart';
 import 'package:indian_booths_studio/domain/events/event_models.dart';
 import 'package:indian_booths_studio/domain/templates/template_catalog.dart';
@@ -163,5 +164,139 @@ void main() {
         ? sessionDir.listSync(recursive: true).whereType<File>().toList()
         : <File>[];
     expect(remainingMedia, isEmpty);
+  });
+
+  test('supports isolated interrupted video recovery, integrity checks, approval, and archiving', () async {
+    final eventA = await events.createEvent(
+      name: 'Video Recovery Event A',
+      eventType: EventType.wedding,
+      eventDate: DateTime.now(),
+    );
+    final eventB = await events.createEvent(
+      name: 'Video Recovery Event B',
+      eventType: EventType.corporate,
+      eventDate: DateTime.now(),
+    );
+
+    // 1. Interrupted video session with intact clip.
+    final savedSessionId = await sessions.createSession(
+      event: eventA,
+      template: null,
+      sessionType: 'video',
+    );
+    final saved = await sessions.recordVideoCapture(
+      eventId: eventA.id,
+      sessionId: savedSessionId,
+      bytes: Uint8List.fromList([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]),
+      finalSessionState: 'interrupted',
+      widthPx: 1920,
+      heightPx: 1080,
+    );
+
+    // 2. Interrupted video session with NO saved clip (failed before persistence).
+    final emptySessionId = await sessions.createSession(
+      event: eventA,
+      template: null,
+      sessionType: 'video',
+    );
+    await sessions.markInterrupted(
+      eventId: eventA.id,
+      sessionId: emptySessionId,
+    );
+
+    // 3. Interrupted photo session must be rejected by video recovery API.
+    final tpl = TemplateCatalog.forEvent(eventId: eventA.id);
+    await templates.saveForEvent(eventA.id, tpl);
+    final photoSessionId = await sessions.createSession(
+      event: eventA,
+      template: tpl,
+      sessionType: 'photo',
+    );
+    await sessions.markInterrupted(
+      eventId: eventA.id,
+      sessionId: photoSessionId,
+    );
+
+    await expectLater(
+      sessions.getInterruptedVideoSession(
+        eventId: eventA.id,
+        sessionId: photoSessionId,
+      ),
+      throwsA(isA<StateError>()),
+    );
+
+    // Cross-event isolation: Event B cannot view, approve, or archive Event A's session.
+    await expectLater(
+      sessions.getInterruptedVideoSession(
+        eventId: eventB.id,
+        sessionId: savedSessionId,
+      ),
+      throwsA(isA<StateError>()),
+    );
+    await expectLater(
+      sessions.markVideoSessionReviewed(
+        eventId: eventB.id,
+        sessionId: savedSessionId,
+      ),
+      throwsA(isA<StateError>()),
+    );
+    await expectLater(
+      sessions.archiveInterruptedSession(
+        eventId: eventB.id,
+        sessionId: savedSessionId,
+      ),
+      throwsA(isA<StateError>()),
+    );
+
+    final list = await sessions.listInterruptedVideoSessions(eventA.id);
+    expect(list.map((r) => r.sessionId).toSet(), {
+      savedSessionId,
+      emptySessionId,
+    });
+
+    final validRecord = await sessions.getInterruptedVideoSession(
+      eventId: eventA.id,
+      sessionId: savedSessionId,
+    );
+    expect(validRecord.canApprove, isTrue);
+    expect(validRecord.outcome, VideoRecordingOutcome.interruptedSaved);
+
+    final emptyRecord = await sessions.getInterruptedVideoSession(
+      eventId: eventA.id,
+      sessionId: emptySessionId,
+    );
+    expect(emptyRecord.canApprove, isFalse);
+    expect(emptyRecord.hasSavedClip, isFalse);
+    expect(emptyRecord.outcome, VideoRecordingOutcome.unrecoverableFailed);
+
+    // Cannot approve an unrecoverable/clip-less video session.
+    await expectLater(
+      sessions.markVideoSessionReviewed(
+        eventId: eventA.id,
+        sessionId: emptySessionId,
+      ),
+      throwsA(isA<StateError>()),
+    );
+
+    // Can approve the verified interrupted video clip -> completed.
+    await sessions.markVideoSessionReviewed(
+      eventId: eventA.id,
+      sessionId: savedSessionId,
+    );
+    final completedRow = await db
+        .customSelect("SELECT state FROM sessions WHERE id = '$savedSessionId'")
+        .getSingle();
+    expect(completedRow.read<String>('state'), 'completed');
+
+    // Archiving marks abandoned while preserving files on disk.
+    await sessions.archiveInterruptedSession(
+      eventId: eventA.id,
+      sessionId: emptySessionId,
+    );
+    final archivedRow = await db
+        .customSelect("SELECT state FROM sessions WHERE id = '$emptySessionId'")
+        .getSingle();
+    expect(archivedRow.read<String>('state'), 'abandoned');
+    expect(File(saved.media.absolutePath).existsSync(), isTrue);
   });
 }

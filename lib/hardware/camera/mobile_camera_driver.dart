@@ -16,11 +16,14 @@ class ProbedCameraHardware {
     this.supportsVideo = false,
     this.supportsFlash = false,
     this.supportsTorch = false,
+    this.torchVerified = false,
     this.supportsTapToFocus = false,
     this.supportsExposurePoint = false,
     this.supportsQualitySelection = false,
     this.maxPhotoShortEdgePx,
     this.maxVideoShortEdgePx,
+    this.supportedPhotoShortEdges = const <int>[],
+    this.supportedVideoShortEdges = const <int>[],
   });
 
   final bool verified;
@@ -28,11 +31,14 @@ class ProbedCameraHardware {
   final bool supportsVideo;
   final bool supportsFlash;
   final bool supportsTorch;
+  final bool torchVerified;
   final bool supportsTapToFocus;
   final bool supportsExposurePoint;
   final bool supportsQualitySelection;
   final int? maxPhotoShortEdgePx;
   final int? maxVideoShortEdgePx;
+  final List<int> supportedPhotoShortEdges;
+  final List<int> supportedVideoShortEdges;
 }
 
 /// Minimal abstraction over a camera session controller so [MobileCameraDriver]
@@ -173,12 +179,31 @@ class _FlutterCameraPlatformBackend implements CameraPlatformBackend {
       }
       final maxPhoto = (raw['maxPhotoHeight'] as num?)?.toInt();
       final maxVideo = (raw['maxVideoHeight'] as num?)?.toInt();
+      final photoEdges =
+          (raw['supportedPhotoShortEdges'] as List?)
+              ?.whereType<num>()
+              .map((value) => value.toInt())
+              .where((value) => value > 0)
+              .toSet()
+              .toList() ??
+          const <int>[];
+      final videoEdges =
+          (raw['supportedVideoShortEdges'] as List?)
+              ?.whereType<num>()
+              .map((value) => value.toInt())
+              .where((value) => value > 0)
+              .toSet()
+              .toList() ??
+          const <int>[];
       return ProbedCameraHardware(
         verified: true,
         supportsPhoto: raw['supportsPhoto'] == true,
         supportsVideo: raw['supportsVideo'] == true,
         supportsFlash: raw['supportsFlash'] == true,
-        supportsTorch: raw['supportsTorch'] == true,
+        // Never assume continuous torch support from FLASH_INFO_AVAILABLE alone.
+        supportsTorch:
+            raw['torchVerified'] == true && raw['supportsTorch'] == true,
+        torchVerified: raw['torchVerified'] == true,
         supportsTapToFocus: raw['supportsTapToFocus'] == true,
         supportsExposurePoint: raw['supportsExposurePoint'] == true,
         supportsQualitySelection: raw['supportsQualitySelection'] == true,
@@ -188,6 +213,8 @@ class _FlutterCameraPlatformBackend implements CameraPlatformBackend {
         maxVideoShortEdgePx: (maxVideo != null && maxVideo > 0)
             ? maxVideo
             : null,
+        supportedPhotoShortEdges: photoEdges,
+        supportedVideoShortEdges: videoEdges,
       );
     } catch (_) {
       // Never guess unsupported features when Camera2 probing is unavailable.
@@ -327,34 +354,46 @@ class MobileCameraDriver implements CameraDriver {
     );
   }
 
+  /// Maps target tiers to Flutter [ResolutionPreset] requests. Output
+  /// resolution is NOT guaranteed and must be checked from captured media.
   ResolutionPreset _toResolutionPreset(CameraQualityPreset preset) {
     switch (preset) {
       case CameraQualityPreset.standard:
-        return ResolutionPreset.high; // ~720p target
+        return ResolutionPreset.high; // ~720p request
       case CameraQualityPreset.high:
-        return ResolutionPreset.veryHigh; // ~1080p target
+        return ResolutionPreset.veryHigh; // ~1080p request
       case CameraQualityPreset.veryHigh:
-        return ResolutionPreset.ultraHigh; // ~2160p/4K target
+        return ResolutionPreset.ultraHigh; // ~2160p/4K request
       case CameraQualityPreset.max:
-        return ResolutionPreset.max; // highest sensor preset
+        return ResolutionPreset.max; // highest sensor request
     }
   }
 
+  /// Conservatively derives selectable presets from explicitly probed stream
+  /// short-edge sizes rather than assuming every tier below `max` exists.
   List<CameraQualityPreset> _supportedPresetsFor(ProbedCameraHardware probed) {
     if (!probed.verified) {
       return const <CameraQualityPreset>[];
     }
-    final maxEdge = probed.maxPhotoShortEdgePx ?? probed.maxVideoShortEdgePx;
-    if (maxEdge == null || maxEdge <= 0) {
+    final explicitEdges = <int>{
+      ...probed.supportedPhotoShortEdges,
+      ...probed.supportedVideoShortEdges,
+    };
+    if (explicitEdges.isEmpty) {
+      // Do not infer selectable tiers solely from a single max dimension.
       return const <CameraQualityPreset>[];
     }
     final presets = <CameraQualityPreset>[];
-    if (maxEdge >= 720) presets.add(CameraQualityPreset.standard);
-    if (maxEdge >= 1080) presets.add(CameraQualityPreset.high);
-    if (maxEdge >= 2160) presets.add(CameraQualityPreset.veryHigh);
-    if (presets.isNotEmpty) {
-      presets.add(CameraQualityPreset.max);
+    if (explicitEdges.contains(720)) {
+      presets.add(CameraQualityPreset.standard);
     }
+    if (explicitEdges.contains(1080)) {
+      presets.add(CameraQualityPreset.high);
+    }
+    if (explicitEdges.contains(2160)) {
+      presets.add(CameraQualityPreset.veryHigh);
+    }
+    presets.add(CameraQualityPreset.max);
     return List<CameraQualityPreset>.unmodifiable(presets);
   }
 
@@ -565,7 +604,11 @@ class MobileCameraDriver implements CameraDriver {
           }
           if (!probed.verified) {
             warnings.add(
-              'Hardware capability probing is unavailable; flash, torch, and focus controls stay disabled until verified on-device.',
+              'Hardware capability probing is unavailable; flash, torch, video, and focus controls stay disabled until verified on-device.',
+            );
+          } else {
+            warnings.add(
+              'Camera capabilities are probed from platform metadata and have not been runtime-tested on this device.',
             );
           }
           _warningMessage = warnings.isEmpty ? null : warnings.join(' ');
@@ -724,9 +767,12 @@ class MobileCameraDriver implements CameraDriver {
 
     final supportedPresets = _supportedPresetsFor(probed);
     // Do not assume flash, torch, video, focus, or resolution switching unless
-    // verified by platform hardware metadata.
+    // verified by platform hardware metadata. Continuous torch is never
+    // inferred solely from flash unit presence (`FLASH_INFO_AVAILABLE`).
     _capabilities = CameraCapabilities(
       capabilitiesVerified: probed.verified,
+      runtimeTested: false,
+      torchVerified: probed.verified && probed.torchVerified,
       supportsPhoto: probed.verified
           ? probed.supportsPhoto
           : controller.isInitialized,
@@ -735,7 +781,8 @@ class MobileCameraDriver implements CameraDriver {
       minZoom: minZoom,
       maxZoom: maxZoom,
       supportsFlash: probed.verified && probed.supportsFlash,
-      supportsTorch: probed.verified && probed.supportsTorch,
+      supportsTorch:
+          probed.verified && probed.torchVerified && probed.supportsTorch,
       supportsExposure: supportsExposure,
       supportsExposurePoint: probed.verified && probed.supportsExposurePoint,
       minExposureOffset: minExposure,

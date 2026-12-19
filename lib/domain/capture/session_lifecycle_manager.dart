@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:drift/drift.dart' show Variable;
+import 'package:drift/drift.dart' show QueryRow, Variable;
 import 'package:uuid/uuid.dart';
 
 import '../../core/storage/media_storage_service.dart';
@@ -9,6 +9,7 @@ import '../../data/database/studio_database.dart';
 import '../events/event_models.dart';
 import '../processing/image_processor.dart';
 import '../templates/template_models.dart';
+import 'capture_models.dart';
 
 /// Application service owning persistent session lifecycle transitions,
 /// event-scoped photo/video capture recording, atomic retake replacement,
@@ -358,6 +359,225 @@ class SessionLifecycleManager {
     );
     if (updated != 1) {
       throw StateError('Session state changed before it could be interrupted.');
+    }
+  }
+
+  /// Loads a single interrupted video session owned by [eventId], checking clip
+  /// existence and SHA-256 integrity without touching photo-template logic.
+  Future<VideoRecoveryRecord> getInterruptedVideoSession({
+    required String eventId,
+    required String sessionId,
+  }) async {
+    final sessionRows = await _database
+        .customSelect(
+          'SELECT id, event_id, session_type, state, started_at '
+          'FROM sessions WHERE id = ? AND event_id = ? AND state = ? LIMIT 1',
+          variables: [
+            Variable.withString(sessionId),
+            Variable.withString(eventId),
+            Variable.withString('interrupted'),
+          ],
+        )
+        .get();
+    if (sessionRows.isEmpty) {
+      throw StateError(
+        'This interrupted video session is no longer available in the active event.',
+      );
+    }
+    final row = sessionRows.single;
+    if (row.read<String>('session_type') != 'video') {
+      throw StateError('The selected session is not a video session.');
+    }
+    return _buildVideoRecoveryRecord(eventId: eventId, sessionRow: row);
+  }
+
+  /// Lists all interrupted video sessions belonging to [eventId].
+  Future<List<VideoRecoveryRecord>> listInterruptedVideoSessions(
+    String eventId,
+  ) async {
+    final rows = await _database
+        .customSelect(
+          'SELECT id, event_id, session_type, state, started_at '
+          'FROM sessions WHERE event_id = ? AND session_type = ? AND state = ? '
+          'ORDER BY started_at DESC',
+          variables: [
+            Variable.withString(eventId),
+            Variable.withString('video'),
+            Variable.withString('interrupted'),
+          ],
+        )
+        .get();
+    final records = <VideoRecoveryRecord>[];
+    for (final row in rows) {
+      records.add(
+        await _buildVideoRecoveryRecord(eventId: eventId, sessionRow: row),
+      );
+    }
+    return records;
+  }
+
+  Future<VideoRecoveryRecord> _buildVideoRecoveryRecord({
+    required String eventId,
+    required QueryRow sessionRow,
+  }) async {
+    final sessionId = sessionRow.read<String>('id');
+    final startedAtEpoch = sessionRow.read<int>('started_at');
+    final startedAt = DateTime.fromMillisecondsSinceEpoch(
+      startedAtEpoch > 1000000000000 ? startedAtEpoch : startedAtEpoch * 1000,
+      isUtc: true,
+    ).toLocal();
+    final captureRows = await _database
+        .customSelect(
+          'SELECT original_path, byte_size, checksum_sha256, width_px, height_px '
+          'FROM captures WHERE session_id = ? AND event_id = ? '
+          'AND media_type = ? AND is_selected = 1 ORDER BY created_at DESC LIMIT 1',
+          variables: [
+            Variable.withString(sessionId),
+            Variable.withString(eventId),
+            Variable.withString('video'),
+          ],
+        )
+        .get();
+    if (captureRows.isEmpty) {
+      return VideoRecoveryRecord(
+        sessionId: sessionId,
+        eventId: eventId,
+        state: sessionRow.read<String>('state'),
+        startedAt: startedAt,
+        hasSavedClip: false,
+        integrityValid: false,
+        mediaIssue: 'No video clip was persisted before recording stopped.',
+      );
+    }
+    final capture = captureRows.single;
+    final relativePath = capture.read<String>('original_path');
+    final byteSize = capture.read<int>('byte_size');
+    final checksum = capture.readNullable<String>('checksum_sha256');
+    final widthPx = capture.read<int>('width_px');
+    final heightPx = capture.read<int>('height_px');
+    try {
+      final file = await _storage.resolveScopedFile(
+        eventId: eventId,
+        relativePath: relativePath,
+      );
+      if (!await file.exists()) {
+        return VideoRecoveryRecord(
+          sessionId: sessionId,
+          eventId: eventId,
+          state: sessionRow.read<String>('state'),
+          startedAt: startedAt,
+          hasSavedClip: false,
+          integrityValid: false,
+          clipRelativePath: relativePath,
+          byteSize: byteSize,
+          sha256Checksum: checksum,
+          widthPx: widthPx,
+          heightPx: heightPx,
+          mediaIssue: 'Saved video file is missing from this event workspace.',
+        );
+      }
+      final bool valid;
+      if (checksum != null && checksum.isNotEmpty) {
+        valid = await _storage.verifyFileIntegrity(
+          eventId: eventId,
+          relativePath: relativePath,
+          expectedSha256: checksum,
+          expectedByteSize: byteSize,
+        );
+      } else {
+        valid = await file.length() == byteSize && byteSize > 0;
+      }
+      return VideoRecoveryRecord(
+        sessionId: sessionId,
+        eventId: eventId,
+        state: sessionRow.read<String>('state'),
+        startedAt: startedAt,
+        hasSavedClip: true,
+        integrityValid: valid,
+        clipRelativePath: relativePath,
+        clipAbsolutePath: file.path,
+        byteSize: byteSize,
+        sha256Checksum: checksum,
+        widthPx: widthPx,
+        heightPx: heightPx,
+        mediaIssue: valid ? null : 'Saved video file failed byte-size or SHA-256 integrity verification.',
+      );
+    } catch (error) {
+      return VideoRecoveryRecord(
+        sessionId: sessionId,
+        eventId: eventId,
+        state: sessionRow.read<String>('state'),
+        startedAt: startedAt,
+        hasSavedClip: false,
+        integrityValid: false,
+        clipRelativePath: relativePath,
+        byteSize: byteSize,
+        sha256Checksum: checksum,
+        widthPx: widthPx,
+        heightPx: heightPx,
+        mediaIssue: 'Could not verify saved video file: $error',
+      );
+    }
+  }
+
+  /// Approves a verified interrupted video session as `completed`. Refuses if
+  /// the clip is missing, corrupt, or owned by another event.
+  Future<void> markVideoSessionReviewed({
+    required String eventId,
+    required String sessionId,
+  }) async {
+    final record = await getInterruptedVideoSession(
+      eventId: eventId,
+      sessionId: sessionId,
+    );
+    if (!record.canApprove) {
+      throw StateError(
+        record.mediaIssue ?? 'Cannot mark this interrupted video session complete without a verified clip.',
+      );
+    }
+    final now = _nowSec();
+    final updated = await _database.customUpdate(
+      'UPDATE sessions SET state = ?, completed_at = ?, updated_at = ? '
+      'WHERE id = ? AND event_id = ? AND session_type = ? AND state = ?',
+      variables: [
+        Variable.withString('completed'),
+        Variable.withInt(now),
+        Variable.withInt(now),
+        Variable.withString(sessionId),
+        Variable.withString(eventId),
+        Variable.withString('video'),
+        Variable.withString('interrupted'),
+      ],
+      updates: {_database.sessions},
+    );
+    if (updated != 1) {
+      throw StateError(
+        'Video session state changed before it could be approved.',
+      );
+    }
+  }
+
+  /// Archives an interrupted session record as `abandoned` while keeping any
+  /// saved media untouched inside the event workspace.
+  Future<void> archiveInterruptedSession({
+    required String eventId,
+    required String sessionId,
+  }) async {
+    final now = _nowSec();
+    final updated = await _database.customUpdate(
+      'UPDATE sessions SET state = ?, approved_for_slideshow = 0, updated_at = ? '
+      'WHERE id = ? AND event_id = ? AND state = ?',
+      variables: [
+        Variable.withString('abandoned'),
+        Variable.withInt(now),
+        Variable.withString(sessionId),
+        Variable.withString(eventId),
+        Variable.withString('interrupted'),
+      ],
+      updates: {_database.sessions},
+    );
+    if (updated != 1) {
+      throw StateError('Interrupted session could not be archived.');
     }
   }
 }

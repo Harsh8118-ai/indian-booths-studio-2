@@ -339,18 +339,24 @@ class _OverviewTab extends ConsumerWidget {
           loading: () => const StudioCard(child: LinearProgressIndicator()),
           error: (error, _) => StudioCard(child: Text('Storage monitor unavailable: $error')),
           data: (report) {
-            final freeGb = (report.availableBytes / (1024 * 1024 * 1024)).toStringAsFixed(1);
+            final freeText = report.isCapacityVerified && report.availableBytes != null
+                ? '${(report.availableBytes! / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB free'
+                : 'Free space unavailable (unverified on this platform)';
             final usedMb = (report.usedByStudioBytes / (1024 * 1024)).toStringAsFixed(1);
-            final tone = report.isCriticalBlock
-                ? StudioBadgeTone.error
-                : report.isLowStorageWarning
-                    ? StudioBadgeTone.warning
-                    : StudioBadgeTone.success;
-            final label = report.isCriticalBlock
-                ? 'CRITICAL SPACE'
-                : report.isLowStorageWarning
-                    ? 'LOW STORAGE'
-                    : 'HEALTHY';
+            final tone = !report.isCapacityVerified
+                ? StudioBadgeTone.neutral
+                : report.isCriticalBlock
+                    ? StudioBadgeTone.error
+                    : report.isLowStorageWarning
+                        ? StudioBadgeTone.warning
+                        : StudioBadgeTone.success;
+            final label = !report.isCapacityVerified
+                ? 'UNVERIFIED'
+                : report.isCriticalBlock
+                    ? 'CRITICAL SPACE'
+                    : report.isLowStorageWarning
+                        ? 'LOW STORAGE'
+                        : 'HEALTHY';
             return StudioCard(
               child: Row(
                 children: [
@@ -361,7 +367,7 @@ class _OverviewTab extends ConsumerWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text('Device Storage Monitor', style: Theme.of(context).textTheme.titleSmall),
-                        Text('Studio media used: $usedMb MB • Available space: $freeGb GB', style: Theme.of(context).textTheme.bodySmall),
+                        Text('Studio media used: $usedMb MB • $freeText', style: Theme.of(context).textTheme.bodySmall),
                       ],
                     ),
                   ),

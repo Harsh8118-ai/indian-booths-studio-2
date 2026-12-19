@@ -445,7 +445,7 @@ class MediaStorageService implements StorageEngine {
   Future<StorageHealthReport> checkStorageHealth() async {
     final root = await resolveStudioRoot();
     final usedBytes = await _directoryByteSize(root);
-    int availableBytes = 10 * 1024 * 1024 * 1024;
+    int? availableBytes;
     if (Platform.isAndroid && rootDirectoryOverride == null) {
       try {
         final result = await _storageChannel.invokeMethod<int>(
@@ -458,19 +458,21 @@ class MediaStorageService implements StorageEngine {
       } catch (error) {
         _logger.warning(
           'Storage',
-          'Could not query Android StatFs available bytes; using fallback.',
+          'Could not query Android StatFs available bytes; reporting capacity as unverified.',
           error,
         );
       }
     }
     final lowThresholdBytes = lowStorageWarningMb * 1024 * 1024;
     final criticalThresholdBytes = criticalStorageBlockMb * 1024 * 1024;
+    final verified = availableBytes != null;
 
     return StorageHealthReport(
       availableBytes: availableBytes,
       usedByStudioBytes: usedBytes,
-      isLowStorageWarning: availableBytes < lowThresholdBytes,
-      isCriticalBlock: availableBytes < criticalThresholdBytes,
+      isLowStorageWarning: verified && availableBytes < lowThresholdBytes,
+      isCriticalBlock: verified && availableBytes < criticalThresholdBytes,
+      isCapacityVerified: verified,
     );
   }
 }

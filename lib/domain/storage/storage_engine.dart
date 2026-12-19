@@ -4,12 +4,16 @@ class StorageHealthReport {
     required this.usedByStudioBytes,
     required this.isLowStorageWarning,
     required this.isCriticalBlock,
+    this.isCapacityVerified = true,
   });
 
-  final int availableBytes;
+  /// Free bytes on the workspace partition, or `null` if the current platform
+  /// cannot verify device capacity (never substituted with a fake fallback).
+  final int? availableBytes;
   final int usedByStudioBytes;
   final bool isLowStorageWarning;
   final bool isCriticalBlock;
+  final bool isCapacityVerified;
 }
 
 abstract interface class StorageEngine {

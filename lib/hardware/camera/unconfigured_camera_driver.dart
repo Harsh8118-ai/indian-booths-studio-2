@@ -38,6 +38,7 @@ class UnconfiguredCameraDriver implements CameraDriver {
     CameraDeviceInfo device, {
     CameraQualityPreset qualityPreset = CameraQualityPreset.veryHigh,
     bool enableAudio = false,
+    bool fallbackWithoutAudio = false,
   }) async {
     _snapshot = const CameraHealthSnapshot(
       status: CameraConnectionStatus.error,
@@ -48,7 +49,7 @@ class UnconfiguredCameraDriver implements CameraDriver {
   }
 
   @override
-  Future<void> disconnect() async {}
+  Future<void> disconnect({bool abortActiveRecording = false}) async {}
 
   @override
   Future<String> capturePhoto({required String outputPath}) async {

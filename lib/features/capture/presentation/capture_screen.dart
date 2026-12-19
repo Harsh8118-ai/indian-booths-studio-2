@@ -9,8 +9,10 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:qr_flutter/qr_flutter.dart';
+
 import '../../../domain/printing/printer_adapter.dart';
 import '../../../domain/processing/image_processor.dart';
+
 import 'package:uuid/uuid.dart';
 
 import '../../../app/providers/studio_providers.dart';
@@ -49,6 +51,22 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
   int _retakesUsed = 0;
   bool _connecting = false;
   bool _capturing = false;
+  bool _recording = false;
+  bool _stoppingRecording = false;
+  int _recordingElapsedSeconds = 0;
+  Timer? _recordingTickTimer;
+  Timer? _maxRecordingTimer;
+  bool _countdownCancelled = false;
+  Completer<void>? _countdownWaiter;
+  Timer? _countdownTimer;
+  bool _audioEnabled = false;
+  bool _audioPermissionDenied = false;
+  String? _cameraWarning;
+  StoredMediaFile? _savedVideo;
+  bool _videoInterrupted = false;
+  CameraQualityPreset _selectedQualityPreset = CameraQualityPreset.veryHigh;
+  StreamSubscription<CameraHealthSnapshot>? _cameraStatusSub;
+  Future<void>? _lifecycleFinalizingFuture;
   bool _autoSequenceActive = false;
   bool _showFlash = false;
   String _sequencePrompt = 'Look at the camera and get ready to pose';
@@ -74,10 +92,35 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
 
   MobileCameraDriver get _driver => ref.read(mobileCameraDriverProvider);
 
+  bool get _isBusy =>
+      _connecting ||
+      _capturing ||
+      _recording ||
+      _stoppingRecording ||
+      _autoSequenceActive ||
+      _composing ||
+      _filtering ||
+      _printing ||
+      _sharing;
+
+  bool _isVideoMode(StudioEvent event) =>
+      event.settings.experienceMode == ExperienceMode.video;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _cameraStatusSub = _driver.statusStream.listen((snapshot) {
+      if (!mounted) return;
+      setState(() {
+        _audioEnabled = snapshot.isAudioEnabled;
+        _audioPermissionDenied = snapshot.audioPermissionDenied;
+        _cameraWarning = snapshot.warningMessage;
+        if (snapshot.status == CameraConnectionStatus.ready) {
+          _selectedQualityPreset = snapshot.qualityPreset;
+        }
+      });
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await _restoreRequestedSession();
       if (mounted) await _connectCamera();
@@ -89,64 +132,191 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
-      _driver.disconnect();
-    } else if (state == AppLifecycleState.resumed && _selectedCamera != null) {
-      _connectCamera(preferred: _selectedCamera);
+      unawaited(_handleLifecyclePause());
+    } else if (state == AppLifecycleState.resumed &&
+        _selectedCamera != null &&
+        _lifecycleFinalizingFuture == null &&
+        !_recording &&
+        !_stoppingRecording &&
+        !_capturing) {
+      unawaited(_connectCamera(preferred: _selectedCamera));
     }
+  }
+
+  void _cancelCountdown() {
+    _countdownCancelled = true;
+    _countdownTimer?.cancel();
+    _countdownTimer = null;
+    final waiter = _countdownWaiter;
+    _countdownWaiter = null;
+    if (waiter != null && !waiter.isCompleted) {
+      waiter.complete();
+    }
+    if (mounted && _countdown != 0) {
+      setState(() => _countdown = 0);
+    }
+  }
+
+  Future<bool> _delayCancellable(Duration duration) async {
+    if (_countdownCancelled || !mounted) return false;
+    final completer = Completer<void>();
+    _countdownWaiter = completer;
+    _countdownTimer = Timer(duration, () {
+      if (!completer.isCompleted) completer.complete();
+    });
+    await completer.future;
+    _countdownTimer = null;
+    if (identical(_countdownWaiter, completer)) _countdownWaiter = null;
+    return !_countdownCancelled && mounted;
+  }
+
+  Future<bool> _runCountdown(int seconds) async {
+    _countdownCancelled = false;
+    for (var remaining = seconds; remaining > 0; remaining--) {
+      if (_countdownCancelled || !mounted) return false;
+      setState(() => _countdown = remaining);
+      final completed = await _delayCancellable(const Duration(seconds: 1));
+      if (!completed) return false;
+    }
+    if (mounted) setState(() => _countdown = 0);
+    return !_countdownCancelled && mounted;
+  }
+
+  Future<void> _handleLifecyclePause() {
+    if (_lifecycleFinalizingFuture != null) return _lifecycleFinalizingFuture!;
+    final future = () async {
+      _cancelCountdown();
+      _recordingTickTimer?.cancel();
+      _recordingTickTimer = null;
+      _maxRecordingTimer?.cancel();
+      _maxRecordingTimer = null;
+
+      final event = ref.read(eventControllerProvider).activeEvent;
+      if ((_recording || _driver.isRecordingVideo) &&
+          event != null &&
+          _sessionId != null) {
+        await _stopVideoRecording(event, interrupted: true);
+      }
+
+      try {
+        await _driver.disconnect(abortActiveRecording: true);
+      } catch (_) {}
+    }();
+    _lifecycleFinalizingFuture = future;
+    future.whenComplete(() {
+      if (identical(_lifecycleFinalizingFuture, future)) {
+        _lifecycleFinalizingFuture = null;
+      }
+    });
+    return future;
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _cameraStatusSub?.cancel();
+    _cancelCountdown();
+    _recordingTickTimer?.cancel();
+    _maxRecordingTimer?.cancel();
     _completionTimer?.cancel();
-    _driver.disconnect();
+    unawaited(
+      _driver.disconnect(abortActiveRecording: true).catchError((_) {}),
+    );
     super.dispose();
   }
 
   Future<void> _restoreRequestedSession() async {
-    final requestedId = GoRouterState.of(context).uri.queryParameters['resumeSession'];
+    final requestedId = GoRouterState.of(context)
+        .uri
+        .queryParameters['resumeSession'];
     if (requestedId == null || requestedId.isEmpty) return;
     final event = ref.read(eventControllerProvider).activeEvent;
     if (event == null) {
-      if (mounted) setState(() => _error = 'Select the event that owns this session before resuming it.');
+      if (mounted)
+        setState(
+          () => _error =
+              'Select the event that owns this session before resuming it.',
+        );
       return;
     }
-    if (mounted) setState(() { _restoringSession = true; _error = null; });
+    if (mounted)
+      setState(() {
+        _restoringSession = true;
+        _error = null;
+      });
     try {
       final db = ref.read(studioDatabaseProvider);
-      final sessionRows = await db.customSelect(
-        'SELECT id, event_id, template_id, target_shot_count, state, final_composition_path FROM sessions WHERE id = ? AND event_id = ? AND state = ? LIMIT 1',
-        variables: [Variable.withString(requestedId), Variable.withString(event.id), Variable.withString('interrupted')],
-      ).get();
-      if (sessionRows.isEmpty) throw StateError('This interrupted session is no longer available in the active event.');
+      final sessionRows = await db
+          .customSelect(
+            'SELECT id, event_id, template_id, target_shot_count, state, final_composition_path FROM sessions WHERE id = ? AND event_id = ? AND state = ? LIMIT 1',
+            variables: [
+              Variable.withString(requestedId),
+              Variable.withString(event.id),
+              Variable.withString('interrupted'),
+            ],
+          )
+          .get();
+      if (sessionRows.isEmpty)
+        throw StateError(
+          'This interrupted session is no longer available in the active event.',
+        );
       final session = sessionRows.single;
       final targetCount = session.read<int>('target_shot_count');
       final templateId = session.readNullable<String>('template_id');
-      if (templateId == null) throw StateError('The original session template is missing. The session cannot be resumed safely.');
-      final templates = await ref.read(templateRepositoryProvider).listForEvent(event.id);
+      if (templateId == null)
+        throw StateError(
+          'The original session template is missing. The session cannot be resumed safely.',
+        );
+      final templates = await ref
+          .read(templateRepositoryProvider)
+          .listForEvent(event.id);
       TemplateDefinition? template;
       for (final item in templates) {
-        if (item.id == templateId && item.eventId == event.id) { template = item; break; }
+        if (item.id == templateId && item.eventId == event.id) {
+          template = item;
+          break;
+        }
       }
       if (template == null || template.photoSlots.length != targetCount) {
-        throw StateError('The original event template is unavailable or no longer matches this session.');
+        throw StateError(
+          'The original event template is unavailable or no longer matches this session.',
+        );
       }
-      final rows = await db.customSelect(
-        'SELECT id, sequence_index, original_path, byte_size, checksum_sha256, edit_recipe_json FROM captures WHERE session_id = ? AND event_id = ? AND media_type = ? AND is_selected = 1 ORDER BY sequence_index ASC',
-        variables: [Variable.withString(requestedId), Variable.withString(event.id), Variable.withString('photo')],
-      ).get();
-      if (targetCount < 1 || rows.length >= targetCount) throw StateError('This session already contains its full photo set. Restore it from the Gallery review queue instead.');
+      final rows = await db
+          .customSelect(
+            'SELECT id, sequence_index, original_path, byte_size, checksum_sha256, edit_recipe_json FROM captures WHERE session_id = ? AND event_id = ? AND media_type = ? AND is_selected = 1 ORDER BY sequence_index ASC',
+            variables: [
+              Variable.withString(requestedId),
+              Variable.withString(event.id),
+              Variable.withString('photo'),
+            ],
+          )
+          .get();
+      if (targetCount < 1 || rows.length >= targetCount)
+        throw StateError(
+          'This session already contains its full photo set. Restore it from the Gallery review queue instead.',
+        );
       final restoredSequences = <int>{};
       for (var index = 0; index < rows.length; index++) {
         final sequence = rows[index].read<int>('sequence_index');
-        if (sequence < 0 || sequence >= targetCount || sequence != index || !restoredSequences.add(sequence)) {
-          throw StateError('The saved photo sequence is inconsistent. The session cannot be resumed safely.');
+        if (sequence < 0 ||
+            sequence >= targetCount ||
+            sequence != index ||
+            !restoredSequences.add(sequence)) {
+          throw StateError(
+            'The saved photo sequence is inconsistent. The session cannot be resumed safely.',
+          );
         }
       }
-      final retakeRows = await db.customSelect(
-        'SELECT COUNT(*) AS retake_count FROM captures WHERE session_id = ? AND event_id = ? AND is_retaken = 1',
-        variables: [Variable.withString(requestedId), Variable.withString(event.id)],
-      ).getSingle();
+      final retakeRows = await db
+          .customSelect(
+            'SELECT COUNT(*) AS retake_count FROM captures WHERE session_id = ? AND event_id = ? AND is_retaken = 1',
+            variables: [
+              Variable.withString(requestedId),
+              Variable.withString(event.id),
+            ],
+          )
+          .getSingle();
       final restoredRetakeCount = retakeRows.read<int>('retake_count');
       final storage = ref.read(mediaStorageServiceProvider);
       final restoredPhotos = <StoredMediaFile>[];
@@ -154,21 +324,36 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       final restoredRecipes = <EditRecipe>[];
       for (final row in rows) {
         final relativePath = row.read<String>('original_path');
-        final file = await storage.resolveScopedFile(eventId: event.id, relativePath: relativePath);
-        if (!await file.exists()) throw StateError('A required original photo is missing: $relativePath');
-        restoredPhotos.add(StoredMediaFile(
+        final file = await storage.resolveScopedFile(
+          eventId: event.id,
           relativePath: relativePath,
-          absolutePath: file.path,
-          byteSize: row.read<int>('byte_size'),
-          sha256Checksum: row.readNullable<String>('checksum_sha256') ?? '',
-        ));
+        );
+        if (!await file.exists())
+          throw StateError(
+            'A required original photo is missing: $relativePath',
+          );
+        restoredPhotos.add(
+          StoredMediaFile(
+            relativePath: relativePath,
+            absolutePath: file.path,
+            byteSize: row.read<int>('byte_size'),
+            sha256Checksum: row.readNullable<String>('checksum_sha256') ?? '',
+          ),
+        );
         restoredIds.add(row.read<String>('id'));
-        restoredRecipes.add(_decodeEditRecipe(row.readNullable<String>('edit_recipe_json')));
+        restoredRecipes.add(
+          _decodeEditRecipe(row.readNullable<String>('edit_recipe_json')),
+        );
       }
-      final composition = session.readNullable<String>('final_composition_path');
+      final composition = session.readNullable<String>(
+        'final_composition_path',
+      );
       String? compositionAbsolute;
       if (composition != null && composition.isNotEmpty) {
-        final file = await storage.resolveScopedFile(eventId: event.id, relativePath: composition);
+        final file = await storage.resolveScopedFile(
+          eventId: event.id,
+          relativePath: composition,
+        );
         if (await file.exists()) compositionAbsolute = file.path;
       }
       final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
@@ -183,7 +368,10 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         ],
         updates: {db.sessions},
       );
-      if (transitioned != 1) throw StateError('This session changed while it was being restored. Refresh the Gallery and try again.');
+      if (transitioned != 1)
+        throw StateError(
+          'This session changed while it was being restored. Refresh the Gallery and try again.',
+        );
       if (!mounted) return;
       setState(() {
         _sessionId = requestedId;
@@ -194,20 +382,43 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         _captureIds.addAll(restoredIds);
         _guestPhotoRecipes.addAll(restoredRecipes);
         _retakesUsed = restoredRetakeCount;
-        _selectedGuestPhotoIndex = restoredPhotos.isEmpty ? 0 : restoredPhotos.length - 1;
+        _selectedGuestPhotoIndex = restoredPhotos.isEmpty
+            ? 0
+            : restoredPhotos.length - 1;
         _compositionPath = compositionAbsolute;
-        _compositionRelativePath = compositionAbsolute == null ? null : composition;
+        _compositionRelativePath = compositionAbsolute == null
+            ? null
+            : composition;
         _originalCompositionPath = compositionAbsolute;
         _restoringSession = false;
         _error = null;
       });
     } catch (error) {
-      if (mounted) setState(() { _restoringSession = false; _error = 'Could not resume session: $error'; });
+      if (mounted)
+        setState(() {
+          _restoringSession = false;
+          _error = 'Could not resume session: $error';
+        });
     }
   }
 
-  Future<void> _connectCamera({CameraDeviceInfo? preferred}) async {
-    if (_connecting) return;
+  Future<void> _connectCamera({
+    CameraDeviceInfo? preferred,
+    bool? enableAudioOverride,
+  }) async {
+    if (_connecting || _recording || _stoppingRecording || _capturing) return;
+    if (_driver.isRecordingVideo) {
+      if (mounted) {
+        setState(() {
+          _error = 'Cannot reconnect camera while a video recording is active.';
+        });
+      }
+      return;
+    }
+    final event = ref.read(eventControllerProvider).activeEvent;
+    final wantsAudio =
+        enableAudioOverride ??
+        (event != null && _isVideoMode(event) && !_audioPermissionDenied);
     setState(() {
       _connecting = true;
       _error = null;
@@ -217,15 +428,34 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       if (devices.isEmpty) {
         throw StateError('No built-in camera is available on this device.');
       }
-      final selected = preferred ??
+      final selected =
+          preferred ??
           devices.firstWhere(
             (device) => device.category == CameraCategory.builtInRear,
             orElse: () => devices.first,
           );
-      await _driver.connect(selected);
+      await _driver.connect(
+        selected,
+        qualityPreset: _selectedQualityPreset,
+        enableAudio: wantsAudio,
+        fallbackWithoutAudio: false,
+      );
+      final snap = _driver.currentSnapshot;
       if (!mounted) return;
       setState(() {
-        _selectedCamera = selected;
+        _selectedCamera = snap.activeDevice ?? selected;
+        _selectedQualityPreset = snap.qualityPreset;
+        _audioEnabled = snap.isAudioEnabled;
+        _audioPermissionDenied = snap.audioPermissionDenied;
+        _cameraWarning = snap.warningMessage;
+        _connecting = false;
+      });
+    } on CameraPermissionDeniedException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _error = error.message;
+        _audioPermissionDenied = error.isAudio;
+        _audioEnabled = false;
         _connecting = false;
       });
     } catch (error) {
@@ -239,7 +469,7 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
 
   Future<void> _switchCamera() async {
     final devices = _driver.discoveredDevices;
-    if (devices.length < 2 || _connecting || _capturing) return;
+    if (devices.length < 2 || _isBusy || _driver.isRecordingVideo) return;
     final currentIndex = devices.indexWhere((d) => d.id == _selectedCamera?.id);
     final next = devices[(currentIndex + 1) % devices.length];
     await _connectCamera(preferred: next);
@@ -275,41 +505,47 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
     return eventBuiltin;
   }
 
-  Future<void> _ensureSession(StudioEvent event) async {
+  Future<void> _ensureSession(
+    StudioEvent event, {
+    String sessionType = 'photo',
+  }) async {
     if (_sessionPersisted) return;
-    _sessionTemplate ??= await _resolveTemplate(event);
-    final sessionId = _sessionId;
-    final template = _sessionTemplate;
-    if (sessionId == null || template == null || template.eventId != event.id) {
-      throw StateError('A valid event-owned session template is required before capture.');
+    final isVideo = sessionType == 'video';
+    if (!isVideo) {
+      _sessionTemplate ??= await _resolveTemplate(event);
     }
-    final db = ref.read(studioDatabaseProvider);
-    final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
-    await db.transaction(() async {
-      await db.customStatement(
-        'INSERT INTO sessions (id, event_id, template_id, session_type, target_shot_count, state, final_composition_path, preview_composition_path, approved_for_slideshow, started_at, completed_at, updated_at, recovered_from_crash) '
-        'VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, NULL, ?, 0)',
-        [
-          sessionId,
-          event.id,
-          template.id,
-          event.settings.experienceMode.name,
-          event.settings.photosPerSession,
-          'capturing',
-          now,
-          now,
-        ],
+    final sessionId = _sessionId;
+    final template = isVideo ? null : _sessionTemplate;
+    if (sessionId == null ||
+        (!isVideo && (template == null || template.eventId != event.id))) {
+      throw StateError(
+        'A valid event-owned session template is required before capture.',
       );
-    });
+    }
+    await ref
+        .read(sessionLifecycleManagerProvider)
+        .createSession(
+          event: event,
+          template: template,
+          sessionType: sessionType,
+          sessionIdOverride: sessionId,
+        );
     _sessionPersisted = true;
   }
 
   Future<void> _composeSession(StudioEvent event) async {
     final template = _sessionTemplate;
     final sessionId = _sessionId;
-    if (template == null || sessionId == null || _photos.length != (_sessionTargetShotCount ?? template.photoSlots.length)) return;
+    if (template == null ||
+        sessionId == null ||
+        _photos.length !=
+            (_sessionTargetShotCount ?? template.photoSlots.length))
+      return;
     if (mounted) setState(() => _composing = true);
-    final tempPath = p.join(Directory.systemTemp.path, 'ibs_composition_${_uuid.v4()}.jpg');
+    final tempPath = p.join(
+      Directory.systemTemp.path,
+      'ibs_composition_${_uuid.v4()}.jpg',
+    );
     try {
       final storage = ref.read(mediaStorageServiceProvider);
       final backgroundPath = await resolveTemplateBackgroundPath(
@@ -322,21 +558,25 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         eventId: event.id,
         template: template,
       );
-      final result = await ref.read(templateCompositionServiceProvider).compose(
-        template: template,
-        photoPaths: _photos.map((photo) => photo.absolutePath).toList(),
-        outputPath: tempPath,
-        backgroundPath: backgroundPath,
-        overlayAssetPaths: overlayPaths,
-      );
+      final result = await ref
+          .read(templateCompositionServiceProvider)
+          .compose(
+            template: template,
+            photoPaths: _photos.map((photo) => photo.absolutePath).toList(),
+            outputPath: tempPath,
+            backgroundPath: backgroundPath,
+            overlayAssetPaths: overlayPaths,
+          );
       final bytes = await File(result.outputPath).readAsBytes();
-      final stored = await ref.read(mediaStorageServiceProvider).writeSessionMediaAtomically(
-        eventId: event.id,
-        sessionId: sessionId,
-        folder: SessionMediaFolder.finalOutput,
-        fileName: 'composition_$sessionId.jpg',
-        bytes: bytes,
-      );
+      final stored = await ref
+          .read(mediaStorageServiceProvider)
+          .writeSessionMediaAtomically(
+            eventId: event.id,
+            sessionId: sessionId,
+            folder: SessionMediaFolder.finalOutput,
+            fileName: 'composition_$sessionId.jpg',
+            bytes: bytes,
+          );
       final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
       final db = ref.read(studioDatabaseProvider);
       final updated = await db.customUpdate(
@@ -352,8 +592,16 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         ],
         updates: {db.sessions},
       );
-      if (updated != 1) throw StateError('The session changed before its composition could be saved.');
-      if (mounted) setState(() { _compositionPath = stored.absolutePath; _compositionRelativePath = stored.relativePath; _originalCompositionPath = stored.absolutePath; });
+      if (updated != 1)
+        throw StateError(
+          'The session changed before its composition could be saved.',
+        );
+      if (mounted)
+        setState(() {
+          _compositionPath = stored.absolutePath;
+          _compositionRelativePath = stored.relativePath;
+          _originalCompositionPath = stored.absolutePath;
+        });
     } finally {
       final file = File(tempPath);
       if (await file.exists()) await file.delete();
@@ -362,26 +610,13 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
   }
 
   Future<void> _finishSession() async {
-    if (_capturing || _composing || _filtering || _printing || _sharing) return;
+    if (_isBusy) return;
     if (_sessionPersisted && _sessionId != null) {
-      final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
       final eventId = ref.read(eventControllerProvider).activeEvent?.id;
       if (eventId == null) throw StateError('The active event is unavailable.');
-      final db = ref.read(studioDatabaseProvider);
-      final updated = await db.customUpdate(
-        'UPDATE sessions SET state = ?, completed_at = ?, updated_at = ? WHERE id = ? AND event_id = ? AND state IN (?, ?)',
-        variables: [
-          Variable.withString('completed'),
-          Variable.withInt(now),
-          Variable.withInt(now),
-          Variable.withString(_sessionId!),
-          Variable.withString(eventId),
-          Variable.withString('reviewing'),
-          Variable.withString('completed'),
-        ],
-        updates: {db.sessions},
-      );
-      if (updated != 1) throw StateError('The session could not be completed because its state changed.');
+      await ref
+          .read(sessionLifecycleManagerProvider)
+          .markCompleted(eventId: eventId, sessionId: _sessionId!);
     }
     if (!mounted) return;
     _completionTimer?.cancel();
@@ -391,98 +626,333 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
 
   void _returnToWelcome() {
     if (!mounted) return;
+    _cancelCountdown();
     _completionTimer?.cancel();
     context.go(AppRoutes.welcome);
   }
 
   Future<void> _leaveCaptureSafely() async {
-    if (_capturing || _composing || _filtering || _printing || _sharing) return;
-    final leave = await showDialog<bool>(context: context, builder: (dialogContext) => AlertDialog(
-      title: const Text('Leave this photo session?'),
-      content: const Text('Your captured originals will be kept. This session will be marked for recovery so the booth attendant can continue it later.'),
-      actions: [
-        TextButton(onPressed: () => Navigator.of(dialogContext).pop(false), child: const Text('Stay here')),
-        FilledButton(onPressed: () => Navigator.of(dialogContext).pop(true), child: const Text('Leave session')),
-      ],
-    ));
-    if (leave != true) return;
-    if (_sessionPersisted && _sessionId != null) {
-      final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
-      final eventId = ref.read(eventControllerProvider).activeEvent?.id;
-      if (eventId == null) throw StateError('The active event is unavailable.');
-      final db = ref.read(studioDatabaseProvider);
-      final updated = await db.customUpdate(
-        'UPDATE sessions SET state = ?, updated_at = ? WHERE id = ? AND event_id = ? AND state IN (?, ?)',
-        variables: [
-          Variable.withString('interrupted'),
-          Variable.withInt(now),
-          Variable.withString(_sessionId!),
-          Variable.withString(eventId),
-          Variable.withString('capturing'),
-          Variable.withString('reviewing'),
+    if (_isBusy) return;
+    final event = ref.read(eventControllerProvider).activeEvent;
+    final isVideo = event != null && _isVideoMode(event);
+    final leave = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(
+          isVideo ? 'Leave this video session?' : 'Leave this photo session?',
+        ),
+        content: Text(
+          isVideo
+              ? 'If a session started, it will be marked for recovery before returning home.'
+              : 'Your captured originals will be kept. This session will be marked for recovery so the booth attendant can continue it later.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Stay here'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Leave session'),
+          ),
         ],
-        updates: {db.sessions},
-      );
-      if (updated != 1) throw StateError('The session state changed before it could be safely interrupted.');
+      ),
+    );
+    if (leave != true) return;
+    _cancelCountdown();
+    if (_sessionPersisted && _sessionId != null && !_showCompletion) {
+      final eventId = event?.id;
+      if (eventId == null) throw StateError('The active event is unavailable.');
+      await ref
+          .read(sessionLifecycleManagerProvider)
+          .markInterrupted(eventId: eventId, sessionId: _sessionId!);
     }
     if (mounted) context.go(AppRoutes.welcome);
   }
 
   Widget _buildCompletion(StudioEvent event) {
-    return SafeArea(child: Center(child: SingleChildScrollView(
-      padding: const EdgeInsets.all(AppSpacing.lg),
-      child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 620), child: Column(
-        mainAxisSize: MainAxisSize.min, children: [
-          const Icon(Icons.check_circle_rounded, color: Color(0xFF83B78C), size: 76),
-          const SizedBox(height: AppSpacing.md),
-          const Text('Thank you!', style: TextStyle(color: Colors.white, fontSize: 32, fontWeight: FontWeight.w700)),
-          const SizedBox(height: AppSpacing.sm),
-          const Text('Your photo experience is complete. Your photos have been saved.', textAlign: TextAlign.center, style: TextStyle(color: Colors.white70, fontSize: 16)),
-          if (_compositionPath != null) ...[
-            const SizedBox(height: AppSpacing.lg),
-            ClipRRect(borderRadius: BorderRadius.circular(AppSpacing.radiusLg), child: Container(color: Colors.white, padding: const EdgeInsets.all(AppSpacing.sm), child: Image.file(File(_compositionPath!), fit: BoxFit.contain, width: double.infinity))),
-          ],
-          const SizedBox(height: AppSpacing.xl),
-          FilledButton.icon(onPressed: _resetForNextSession, icon: const Icon(Icons.home_outlined), label: const Text('Ready for the Next Guest')),
-          const SizedBox(height: AppSpacing.sm),
-          const Text('The kiosk will return automatically in 30 seconds.', style: TextStyle(color: Colors.white54, fontSize: 12)),
-        ],
-      )),
-    )));
+    final isVideo = _savedVideo != null;
+    return SafeArea(
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(AppSpacing.lg),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 620),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  _videoInterrupted
+                      ? Icons.warning_amber_rounded
+                      : Icons.check_circle_rounded,
+                  color: _videoInterrupted
+                      ? const Color(0xFFE0B45A)
+                      : const Color(0xFF83B78C),
+                  size: 76,
+                ),
+                const SizedBox(height: AppSpacing.md),
+                Text(
+                  _videoInterrupted ? 'Clip Saved for Recovery' : 'Thank you!',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 32,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                Text(
+                  isVideo
+                      ? (_videoInterrupted
+                            ? 'Recording was interrupted and the partial video clip was safely saved under this event.'
+                            : 'Your video clip has been saved offline inside this event workspace.')
+                      : 'Your photo experience is complete. Your photos have been saved.',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.white70, fontSize: 16),
+                ),
+                if (isVideo) ...[
+                  const SizedBox(height: AppSpacing.md),
+                  Text(
+                    '${(_savedVideo!.byteSize / (1024 * 1024)).toStringAsFixed(2)} MB • ${_audioEnabled ? 'Audio recorded' : 'No audio'}',
+                    style: const TextStyle(color: Colors.white54, fontSize: 13),
+                  ),
+                ],
+                if (_compositionPath != null) ...[
+                  const SizedBox(height: AppSpacing.lg),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(AppSpacing.radiusLg),
+                    child: Container(
+                      color: Colors.white,
+                      padding: const EdgeInsets.all(AppSpacing.sm),
+                      child: Image.file(
+                        File(_compositionPath!),
+                        fit: BoxFit.contain,
+                        width: double.infinity,
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: AppSpacing.xl),
+                FilledButton.icon(
+                  onPressed: _resetForNextSession,
+                  icon: const Icon(Icons.home_outlined),
+                  label: const Text('Ready for the Next Guest'),
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                const Text(
+                  'The kiosk will return automatically in 30 seconds.',
+                  style: TextStyle(color: Colors.white54, fontSize: 12),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   void _resetForNextSession() {
+    _cancelCountdown();
     _completionTimer?.cancel();
-    setState(() { _showCompletion = false; _clearSessionState(); });
+    setState(() {
+      _showCompletion = false;
+      _clearSessionState();
+    });
     context.go(AppRoutes.welcome);
+  }
+
+  Future<void> _startVideoRecording(StudioEvent event) async {
+    if (_isBusy || _selectedCamera == null || _driver.isRecordingVideo) return;
+    if (!_driver.capabilities.supportsVideo) {
+      setState(() {
+        _error = 'Video recording is not supported or verified on this camera.';
+      });
+      return;
+    }
+    setState(() {
+      _error = null;
+      _savedVideo = null;
+      _videoInterrupted = false;
+      _recordingElapsedSeconds = 0;
+      _sequencePrompt = 'Get ready to record your video!';
+    });
+
+    final completedCountdown = await _runCountdown(
+      event.settings.countdownSeconds,
+    );
+    if (!completedCountdown || !mounted) {
+      if (mounted) {
+        setState(() => _sequencePrompt = 'Countdown cancelled.');
+      }
+      return;
+    }
+
+    final maxSeconds = event.settings.videoDurationSeconds.clamp(3, 180);
+    try {
+      _sessionId ??= _uuid.v4();
+      await _ensureSession(event, sessionType: 'video');
+      await _driver.startVideoRecording();
+      if (!mounted) {
+        await _stopVideoRecording(event, interrupted: true);
+        return;
+      }
+      setState(() {
+        _recording = true;
+        _recordingElapsedSeconds = 0;
+        _sequencePrompt = _audioEnabled
+            ? 'Recording video with audio…'
+            : 'Recording video (no audio)…';
+      });
+      _recordingTickTimer?.cancel();
+      _recordingTickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted || !_recording) return;
+        setState(() => _recordingElapsedSeconds++);
+      });
+      _maxRecordingTimer?.cancel();
+      _maxRecordingTimer = Timer(Duration(seconds: maxSeconds), () {
+        if (mounted && _recording && !_stoppingRecording) {
+          unawaited(_stopVideoRecording(event, interrupted: false));
+        }
+      });
+    } catch (error) {
+      if (_sessionPersisted && _sessionId != null) {
+        try {
+          await ref
+              .read(sessionLifecycleManagerProvider)
+              .markInterrupted(eventId: event.id, sessionId: _sessionId!);
+        } catch (_) {}
+      }
+      if (mounted) {
+        setState(() {
+          _recording = false;
+          _error = error.toString().replaceFirst('Exception: ', '');
+          _sequencePrompt = 'Could not start video recording.';
+        });
+      }
+    }
+  }
+
+  Future<void> _stopVideoRecording(
+    StudioEvent event, {
+    required bool interrupted,
+  }) async {
+    if ((!_recording && !_driver.isRecordingVideo) || _stoppingRecording)
+      return;
+    _recordingTickTimer?.cancel();
+    _recordingTickTimer = null;
+    _maxRecordingTimer?.cancel();
+    _maxRecordingTimer = null;
+    if (mounted) {
+      setState(() {
+        _stoppingRecording = true;
+        _sequencePrompt = 'Finalizing video clip…';
+      });
+    } else {
+      _stoppingRecording = true;
+    }
+
+    final tempPath = p.join(
+      Directory.systemTemp.path,
+      'ibs_video_${_uuid.v4()}.mp4',
+    );
+    try {
+      await _driver.stopVideoRecording(outputPath: tempPath);
+      final file = File(tempPath);
+      final bytes = await file.readAsBytes();
+      if (bytes.isEmpty) {
+        throw const MediaStorageException('Recorded video file is empty.');
+      }
+      final snap = _driver.currentSnapshot;
+      final saved = await ref
+          .read(sessionLifecycleManagerProvider)
+          .recordVideoCapture(
+            eventId: event.id,
+            sessionId: _sessionId!,
+            bytes: bytes,
+            finalSessionState: interrupted ? 'interrupted' : 'completed',
+            widthPx: snap.previewWidthPx ?? 0,
+            heightPx: snap.previewHeightPx ?? 0,
+          );
+      if (!mounted) return;
+      setState(() {
+        _savedVideo = saved.media;
+        _videoInterrupted = interrupted;
+        _recording = false;
+        _stoppingRecording = false;
+        _showCompletion = true;
+        _sequencePrompt = interrupted
+            ? 'Recording interrupted; clip saved for recovery.'
+            : 'Video saved!';
+      });
+      _completionTimer?.cancel();
+      _completionTimer = Timer(const Duration(seconds: 30), _returnToWelcome);
+    } catch (error) {
+      if (_sessionPersisted && _sessionId != null) {
+        try {
+          await ref
+              .read(sessionLifecycleManagerProvider)
+              .markInterrupted(eventId: event.id, sessionId: _sessionId!);
+        } catch (_) {}
+      }
+      if (mounted) {
+        setState(() {
+          _recording = false;
+          _stoppingRecording = false;
+          _videoInterrupted = true;
+          _error =
+              'Video could not be saved cleanly (session marked interrupted): $error';
+          _sequencePrompt = 'Recording interrupted.';
+        });
+      } else {
+        _recording = false;
+        _stoppingRecording = false;
+      }
+    } finally {
+      final temp = File(tempPath);
+      if (await temp.exists()) {
+        try {
+          await temp.delete();
+        } catch (_) {}
+      }
+    }
   }
 
   Future<void> _startAutoSequence() async {
     final event = ref.read(eventControllerProvider).activeEvent;
-    if (event == null || _capturing || _autoSequenceActive || _connecting || _selectedCamera == null) {
+    if (event == null ||
+        _isVideoMode(event) ||
+        _isBusy ||
+        _selectedCamera == null) {
       return;
     }
-    final targetCount = _sessionTargetShotCount ?? event.settings.photosPerSession;
+    final targetCount =
+        _sessionTargetShotCount ?? event.settings.photosPerSession;
     if (_photos.length >= targetCount) return;
 
     setState(() {
       _autoSequenceActive = true;
       _error = null;
+      _countdownCancelled = false;
     });
     try {
-      while (mounted && _photos.length < targetCount) {
+      while (mounted && !_countdownCancelled && _photos.length < targetCount) {
         final shotNumber = _photos.length + 1;
         setState(() {
           _sequencePrompt = 'Get ready for photo $shotNumber of $targetCount!';
         });
         await _capture(partOfSequence: true);
-        if (!mounted || _error != null) break;
+        if (!mounted || _countdownCancelled || _error != null) break;
         if (_photos.length < targetCount) {
-          final delaySeconds = event.settings.interShotDelaySeconds.clamp(1, 10);
+          final delaySeconds = event.settings.interShotDelaySeconds.clamp(
+            1,
+            10,
+          );
           setState(() {
             _sequencePrompt = 'Great shot! Next pose coming up…';
           });
-          await Future<void>.delayed(Duration(seconds: delaySeconds));
+          final keptGoing = await _delayCancellable(
+            Duration(seconds: delaySeconds),
+          );
+          if (!keptGoing) break;
         }
       }
     } finally {
@@ -491,18 +961,31 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
           _autoSequenceActive = false;
           _sequencePrompt = _photos.length >= targetCount
               ? 'Your photo set is ready!'
+              : _countdownCancelled
+              ? 'Sequence paused.'
               : 'Look at the camera and get ready to pose';
         });
       }
     }
   }
 
-  Future<void> _capture({bool isRetake = false, bool partOfSequence = false}) async {
+  Future<void> _capture({
+    bool isRetake = false,
+    bool partOfSequence = false,
+  }) async {
     final event = ref.read(eventControllerProvider).activeEvent;
-    if (event == null || _capturing || _connecting || _selectedCamera == null) {
+    if (event == null ||
+        _isVideoMode(event) ||
+        _capturing ||
+        _recording ||
+        _stoppingRecording ||
+        _connecting ||
+        _driver.isRecordingVideo ||
+        _selectedCamera == null) {
       return;
     }
-    final targetCount = _sessionTargetShotCount ?? event.settings.photosPerSession;
+    final targetCount =
+        _sessionTargetShotCount ?? event.settings.photosPerSession;
     if (!isRetake && _photos.length >= targetCount) return;
     if (isRetake &&
         (!event.settings.allowRetakes ||
@@ -522,22 +1005,22 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       }
     });
     try {
-      for (var seconds = event.settings.countdownSeconds; seconds > 0; seconds--) {
-        if (!mounted) return;
-        setState(() => _countdown = seconds);
-        await Future<void>.delayed(const Duration(seconds: 1));
-      }
-      if (!mounted) return;
+      final completedCountdown = await _runCountdown(
+        event.settings.countdownSeconds,
+      );
+      if (!completedCountdown || !mounted) return;
       setState(() {
         _countdown = 0;
         _showFlash = true;
       });
-      unawaited(Future<void>.delayed(const Duration(milliseconds: 180), () {
-        if (mounted) setState(() => _showFlash = false);
-      }));
+      unawaited(
+        Future<void>.delayed(const Duration(milliseconds: 180), () {
+          if (mounted) setState(() => _showFlash = false);
+        }),
+      );
 
       _sessionId ??= _uuid.v4();
-      await _ensureSession(event);
+      await _ensureSession(event, sessionType: 'photo');
       final tempPath = p.join(
         Directory.systemTemp.path,
         'ibs_${_uuid.v4()}.jpg',
@@ -546,74 +1029,19 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         await _driver.capturePhoto(outputPath: tempPath);
         final bytes = await File(tempPath).readAsBytes();
         final sequence = isRetake ? _photos.length - 1 : _photos.length;
-        final fileName = ref.read(mediaStorageServiceProvider).generateUniqueFilename(
-              prefix: 'photo_${sequence + 1}',
-              extension: 'jpg',
-            );
-        final stored = await ref
-            .read(mediaStorageServiceProvider)
-            .writeSessionMediaAtomically(
-              eventId: event.id,
-              sessionId: _sessionId!,
-              folder: SessionMediaFolder.original,
-              fileName: fileName,
-              bytes: bytes,
-            );
-        final captureId = _uuid.v4();
-        final db = ref.read(studioDatabaseProvider);
-        final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
         final previewSize = _driver.previewController?.value.previewSize;
         final oldId = isRetake ? _captureIds.last : null;
-        await db.transaction(() async {
-          final sessionRows = await db.customSelect(
-            'SELECT state, event_id FROM sessions WHERE id = ? AND event_id = ? LIMIT 1',
-            variables: [Variable.withString(_sessionId!), Variable.withString(event.id)],
-          ).get();
-          if (sessionRows.isEmpty || sessionRows.single.read<String>('state') != 'capturing') {
-            throw StateError('This capture session is no longer active.');
-          }
-          if (isRetake) {
-            final replaced = await db.customUpdate(
-              'UPDATE captures SET is_selected = 0, updated_at = ? WHERE id = ? AND session_id = ? AND event_id = ? AND media_type = ? AND is_selected = 1',
-              variables: [
-                Variable.withInt(now),
-                Variable.withString(oldId!),
-                Variable.withString(_sessionId!),
-                Variable.withString(event.id),
-                Variable.withString('photo'),
-              ],
-              updates: {db.captures},
+        final recorded = await ref
+            .read(sessionLifecycleManagerProvider)
+            .recordPhotoCapture(
+              eventId: event.id,
+              sessionId: _sessionId!,
+              sequenceIndex: sequence,
+              bytes: bytes,
+              widthPx: previewSize?.width.round() ?? 0,
+              heightPx: previewSize?.height.round() ?? 0,
+              replacingCaptureId: oldId,
             );
-            if (replaced != 1) throw StateError('The photo selected for retake is no longer available.');
-          } else {
-            final selectedRows = await db.customSelect(
-              'SELECT COUNT(*) AS selected_count FROM captures WHERE session_id = ? AND event_id = ? AND media_type = ? AND is_selected = 1',
-              variables: [Variable.withString(_sessionId!), Variable.withString(event.id), Variable.withString('photo')],
-            ).getSingle();
-            if (selectedRows.read<int>('selected_count') != sequence) {
-              throw StateError('The photo sequence changed. Please retry this capture.');
-            }
-          }
-          await db.customStatement(
-            'INSERT INTO captures (id, session_id, event_id, sequence_index, media_type, original_path, edited_path, edit_recipe_json, is_selected, is_retaken, width_px, height_px, byte_size, checksum_sha256, created_at, updated_at) '
-            'VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 1, ?, ?, ?, ?, ?, ?, ?)',
-            [
-              captureId,
-              _sessionId,
-              event.id,
-              sequence,
-              'photo',
-              stored.relativePath,
-              isRetake ? 1 : 0,
-              previewSize?.width.round() ?? 0,
-              previewSize?.height.round() ?? 0,
-              stored.byteSize,
-              stored.sha256Checksum,
-              now,
-              now,
-            ],
-          );
-        });
         if (!mounted) return;
         if (isRetake) {
           _captureIds.removeLast();
@@ -622,8 +1050,8 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
           _retakesUsed++;
         }
         setState(() {
-          _photos.add(stored);
-          _captureIds.add(captureId);
+          _photos.add(recorded.media);
+          _captureIds.add(recorded.captureId);
           _guestPhotoRecipes.add(const EditRecipe());
           _selectedGuestPhotoIndex = _photos.length - 1;
           _selectedGuestFilter = 'none';
@@ -634,7 +1062,6 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         });
         if (_photos.length >= targetCount) {
           await _composeSession(event);
-
         }
       } finally {
         final temp = File(tempPath);
@@ -653,6 +1080,9 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
   }
 
   void _clearSessionState() {
+    _cancelCountdown();
+    _recordingTickTimer?.cancel();
+    _maxRecordingTimer?.cancel();
     _photos.clear();
     _captureIds.clear();
     _sessionId = null;
@@ -662,6 +1092,11 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
     _compositionPath = null;
     _compositionRelativePath = null;
     _originalCompositionPath = null;
+    _savedVideo = null;
+    _videoInterrupted = false;
+    _recording = false;
+    _stoppingRecording = false;
+    _recordingElapsedSeconds = 0;
     _guestPhotoRecipes.clear();
     _selectedGuestPhotoIndex = 0;
     _showBefore = false;
@@ -674,17 +1109,46 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
     _error = null;
   }
 
-  Widget _buildGuestAdjustment(String label, double value, double min, double max, ValueChanged<double> onChanged, VoidCallback onChangeEnd) {
+  Widget _buildGuestAdjustment(
+    String label,
+    double value,
+    double min,
+    double max,
+    ValueChanged<double> onChanged,
+    VoidCallback onChangeEnd,
+  ) {
     final display = value.toStringAsFixed(2);
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-        Text(label, style: const TextStyle(color: Colors.white70)),
-        Text(display, style: const TextStyle(color: Colors.white54, fontSize: 12)),
-      ]),
-      Slider(value: value.clamp(min, max), min: min, max: max, onChanged: _filtering ? null : onChanged, onChangeEnd: (_) => onChangeEnd()),
-    ]);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(label, style: const TextStyle(color: Colors.white70)),
+            Text(
+              display,
+              style: const TextStyle(color: Colors.white54, fontSize: 12),
+            ),
+          ],
+        ),
+        Slider(
+          value: value.clamp(min, max),
+          min: min,
+          max: max,
+          onChanged: _filtering ? null : onChanged,
+          onChangeEnd: (_) => onChangeEnd(),
+        ),
+      ],
+    );
   }
-  EditRecipe _currentGuestRecipe() => EditRecipe(filterId: _selectedGuestFilter, brightness: _guestBrightness, contrast: _guestContrast, saturation: _guestSaturation, warmth: _guestWarmth);
+
+  EditRecipe _currentGuestRecipe() => EditRecipe(
+    filterId: _selectedGuestFilter,
+    brightness: _guestBrightness,
+    contrast: _guestContrast,
+    saturation: _guestSaturation,
+    warmth: _guestWarmth,
+  );
 
   EditRecipe _decodeEditRecipe(String? encoded) {
     if (encoded == null || encoded.isEmpty) return const EditRecipe();
@@ -709,27 +1173,14 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
   Future<void> _persistGuestRecipes(StudioEvent event) async {
     final sessionId = _sessionId;
     if (sessionId == null) return;
-    final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
-    final db = ref.read(studioDatabaseProvider);
-    if (_captureIds.length != _guestPhotoRecipes.length) {
-      throw StateError('The selected photo edits are out of sync with the session.');
-    }
-    await db.transaction(() async {
-      for (var index = 0; index < _captureIds.length; index++) {
-        final updated = await db.customUpdate(
-          'UPDATE captures SET edit_recipe_json = ?, updated_at = ? WHERE id = ? AND session_id = ? AND event_id = ? AND is_selected = 1',
-          variables: [
-            Variable.withString(jsonEncode(_guestPhotoRecipes[index].toJson())),
-            Variable.withInt(now),
-            Variable.withString(_captureIds[index]),
-            Variable.withString(sessionId),
-            Variable.withString(event.id),
-          ],
-          updates: {db.captures},
+    await ref
+        .read(sessionLifecycleManagerProvider)
+        .persistRecipes(
+          eventId: event.id,
+          sessionId: sessionId,
+          captureIds: _captureIds,
+          recipes: _guestPhotoRecipes,
         );
-        if (updated != 1) throw StateError('A selected photo changed while saving its edit. Please retry.');
-      }
-    });
   }
 
   void _loadGuestRecipe(int index) {
@@ -748,86 +1199,318 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
 
   Widget _buildGuestReview(StudioEvent event) {
     final settings = event.settings;
-    return SafeArea(child: Center(child: SingleChildScrollView(
-      padding: const EdgeInsets.all(AppSpacing.lg),
-      child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760), child: Column(
-        mainAxisSize: MainAxisSize.min, children: [
-          const Icon(Icons.check_circle, color: Colors.green, size: 48),
-          const SizedBox(height: AppSpacing.sm),
-          const Text('Your photos are ready!', style: TextStyle(color: Colors.white, fontSize: 25, fontWeight: FontWeight.w700)),
-          const SizedBox(height: AppSpacing.lg),
-          if (_compositionPath != null) ...[
-            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-              const Text('Print preview', style: TextStyle(color: Colors.white70, fontWeight: FontWeight.w600)),
-              TextButton.icon(
-                onPressed: _filtering || _originalCompositionPath == null ? null : () => setState(() => _showBefore = !_showBefore),
-                icon: Icon(_showBefore ? Icons.visibility : Icons.compare),
-                label: Text(_showBefore ? 'Show edited' : 'Before / after'),
-              ),
-            ]),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(AppSpacing.radiusLg),
-              child: Container(color: Colors.white, padding: const EdgeInsets.all(AppSpacing.sm),
-                child: Image.file(File(_showBefore ? _originalCompositionPath! : _compositionPath!), key: ValueKey(_showBefore ? _originalCompositionPath : _compositionPath), fit: BoxFit.contain, width: double.infinity)),
+    return SafeArea(
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(AppSpacing.lg),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 760),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.check_circle, color: Colors.green, size: 48),
+                const SizedBox(height: AppSpacing.sm),
+                const Text(
+                  'Your photos are ready!',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 25,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: AppSpacing.lg),
+                if (_compositionPath != null) ...[
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'Print preview',
+                        style: TextStyle(
+                          color: Colors.white70,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed:
+                            _filtering || _originalCompositionPath == null
+                            ? null
+                            : () => setState(() => _showBefore = !_showBefore),
+                        icon: Icon(
+                          _showBefore ? Icons.visibility : Icons.compare,
+                        ),
+                        label: Text(
+                          _showBefore ? 'Show edited' : 'Before / after',
+                        ),
+                      ),
+                    ],
+                  ),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(AppSpacing.radiusLg),
+                    child: Container(
+                      color: Colors.white,
+                      padding: const EdgeInsets.all(AppSpacing.sm),
+                      child: Image.file(
+                        File(
+                          _showBefore
+                              ? _originalCompositionPath!
+                              : _compositionPath!,
+                        ),
+                        key: ValueKey(
+                          _showBefore
+                              ? _originalCompositionPath
+                              : _compositionPath,
+                        ),
+                        fit: BoxFit.contain,
+                        width: double.infinity,
+                      ),
+                    ),
+                  ),
+                  if (_showBefore)
+                    const Padding(
+                      padding: EdgeInsets.only(top: AppSpacing.xs),
+                      child: Text(
+                        'Original composition',
+                        style: TextStyle(color: Colors.white54, fontSize: 12),
+                      ),
+                    ),
+                ],
+                const SizedBox(height: AppSpacing.lg),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Edit photo ${_selectedGuestPhotoIndex + 1} of ${_photos.length}',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 17,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: AppSpacing.xs),
+                const Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Select a frame below. Adjustments apply only to that photo.',
+                    style: TextStyle(color: Colors.white60, fontSize: 12),
+                  ),
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                SizedBox(
+                  height: 94,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: _photos.length,
+                    separatorBuilder: (_, _) =>
+                        const SizedBox(width: AppSpacing.sm),
+                    itemBuilder: (context, index) => InkWell(
+                      onTap: _filtering ? null : () => _loadGuestRecipe(index),
+                      borderRadius: BorderRadius.circular(10),
+                      child: Container(
+                        padding: const EdgeInsets.all(3),
+                        decoration: BoxDecoration(
+                          border: Border.all(
+                            color: index == _selectedGuestPhotoIndex
+                                ? Colors.white
+                                : Colors.transparent,
+                            width: 2,
+                          ),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(7),
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              Image.file(
+                                File(_photos[index].absolutePath),
+                                width: 78,
+                                height: 84,
+                                fit: BoxFit.cover,
+                              ),
+                              Positioned(
+                                left: 4,
+                                bottom: 3,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 5,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black54,
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    '${index + 1}',
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 11,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: AppSpacing.md),
+                const Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Choose your look',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                if (_filtering) const LinearProgressIndicator(),
+                Wrap(
+                  spacing: AppSpacing.xs,
+                  runSpacing: AppSpacing.xs,
+                  children: [
+                    for (final option in const [
+                      ('none', 'Original'),
+                      ('vivid', 'Vivid'),
+                      ('warm', 'Warm'),
+                      ('cool', 'Cool'),
+                      ('mono', 'B&W'),
+                      ('sepia', 'Vintage'),
+                    ])
+                      ChoiceChip(
+                        label: Text(option.$2),
+                        selected: _selectedGuestFilter == option.$1,
+                        onSelected: _filtering
+                            ? null
+                            : (_) => _applyGuestFilter(event, option.$1),
+                      ),
+                  ],
+                ),
+                if (_filtering)
+                  const Padding(
+                    padding: EdgeInsets.only(top: AppSpacing.xs),
+                    child: Text(
+                      'Updating your print preview...',
+                      style: TextStyle(color: Colors.white70),
+                    ),
+                  ),
+                const SizedBox(height: AppSpacing.md),
+                _buildGuestAdjustment(
+                  'Brightness',
+                  _guestBrightness,
+                  -0.5,
+                  0.5,
+                  (value) => setState(() => _guestBrightness = value),
+                  () => _renderGuestEdits(event),
+                ),
+                _buildGuestAdjustment(
+                  'Contrast',
+                  _guestContrast,
+                  0.5,
+                  1.8,
+                  (value) => setState(() => _guestContrast = value),
+                  () => _renderGuestEdits(event),
+                ),
+                _buildGuestAdjustment(
+                  'Saturation',
+                  _guestSaturation,
+                  0,
+                  2,
+                  (value) => setState(() => _guestSaturation = value),
+                  () => _renderGuestEdits(event),
+                ),
+                _buildGuestAdjustment(
+                  'Warmth',
+                  _guestWarmth,
+                  -1,
+                  1,
+                  (value) => setState(() => _guestWarmth = value),
+                  () => _renderGuestEdits(event),
+                ),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton.icon(
+                    onPressed: _filtering
+                        ? null
+                        : () {
+                            setState(() {
+                              _guestBrightness = 0;
+                              _guestContrast = 1;
+                              _guestSaturation = 1;
+                              _guestWarmth = 0;
+                              _selectedGuestFilter = 'none';
+                              _showBefore = false;
+                            });
+                            if (_selectedGuestPhotoIndex <
+                                _guestPhotoRecipes.length)
+                              _guestPhotoRecipes[_selectedGuestPhotoIndex] =
+                                  const EditRecipe();
+                            _renderGuestEdits(event);
+                          },
+                    icon: const Icon(Icons.restart_alt),
+                    label: const Text('Reset this photo'),
+                  ),
+                ),
+                const SizedBox(height: AppSpacing.md),
+                const SizedBox(height: AppSpacing.lg),
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: AppSpacing.sm,
+                  runSpacing: AppSpacing.sm,
+                  children: [
+                    if (settings.allowRetakes &&
+                        _retakesUsed < settings.maxRetakes)
+                      OutlinedButton.icon(
+                        onPressed: _capturing || _printing || _sharing
+                            ? null
+                            : () => _capture(isRetake: true),
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Retake Last Photo'),
+                      ),
+                    if (settings.qrSharingEnabled)
+                      FilledButton.icon(
+                        onPressed: _sharing || _filtering || _capturing
+                            ? null
+                            : () => _shareGuestPhoto(event),
+                        icon: const Icon(Icons.qr_code_2),
+                        label: Text(
+                          _sharing ? 'Preparing QR...' : 'Get Photo QR',
+                        ),
+                      ),
+                    FilledButton.tonalIcon(
+                      onPressed: _printing || _filtering || _capturing
+                          ? null
+                          : () => _printGuestPhoto(event),
+                      icon: const Icon(Icons.print_outlined),
+                      label: Text(
+                        _printing ? 'Preparing Print...' : 'Print My Photos',
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppSpacing.md),
+                OutlinedButton.icon(
+                  onPressed: _capturing || _printing || _sharing || _filtering
+                      ? null
+                      : _finishSession,
+                  icon: const Icon(Icons.done_all),
+                  label: const Text('Done - Start New Session'),
+                ),
+              ],
             ),
-            if (_showBefore) const Padding(padding: EdgeInsets.only(top: AppSpacing.xs), child: Text('Original composition', style: TextStyle(color: Colors.white54, fontSize: 12))),
-          ],
-          const SizedBox(height: AppSpacing.lg),
-          Align(alignment: Alignment.centerLeft, child: Text('Edit photo ${_selectedGuestPhotoIndex + 1} of ${_photos.length}', style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w600))),
-          const SizedBox(height: AppSpacing.xs),
-          const Align(alignment: Alignment.centerLeft, child: Text('Select a frame below. Adjustments apply only to that photo.', style: TextStyle(color: Colors.white60, fontSize: 12))),
-          const SizedBox(height: AppSpacing.sm),
-          SizedBox(height: 94, child: ListView.separated(
-            scrollDirection: Axis.horizontal, itemCount: _photos.length,
-            separatorBuilder: (_, _) => const SizedBox(width: AppSpacing.sm),
-            itemBuilder: (context, index) => InkWell(
-              onTap: _filtering ? null : () => _loadGuestRecipe(index),
-              borderRadius: BorderRadius.circular(10),
-              child: Container(
-                padding: const EdgeInsets.all(3),
-                decoration: BoxDecoration(border: Border.all(color: index == _selectedGuestPhotoIndex ? Colors.white : Colors.transparent, width: 2), borderRadius: BorderRadius.circular(10)),
-                child: ClipRRect(borderRadius: BorderRadius.circular(7), child: Stack(fit: StackFit.expand, children: [
-                  Image.file(File(_photos[index].absolutePath), width: 78, height: 84, fit: BoxFit.cover),
-                  Positioned(left: 4, bottom: 3, child: Container(padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2), decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(4)), child: Text('${index + 1}', style: const TextStyle(color: Colors.white, fontSize: 11)))),
-                ])),
-              ),
-            ),
-          )),
-          const SizedBox(height: AppSpacing.md),
-          const Align(alignment: Alignment.centerLeft, child: Text('Choose your look', style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600))),
-          const SizedBox(height: AppSpacing.sm),
-          if (_filtering) const LinearProgressIndicator(),
-          Wrap(spacing: AppSpacing.xs, runSpacing: AppSpacing.xs, children: [
-            for (final option in const [('none', 'Original'), ('vivid', 'Vivid'), ('warm', 'Warm'), ('cool', 'Cool'), ('mono', 'B&W'), ('sepia', 'Vintage')])
-              ChoiceChip(label: Text(option.$2), selected: _selectedGuestFilter == option.$1, onSelected: _filtering ? null : (_) => _applyGuestFilter(event, option.$1)),
-          ]),
-          if (_filtering) const Padding(padding: EdgeInsets.only(top: AppSpacing.xs), child: Text('Updating your print preview...', style: TextStyle(color: Colors.white70))),
-          const SizedBox(height: AppSpacing.md),
-          _buildGuestAdjustment('Brightness', _guestBrightness, -0.5, 0.5, (value) => setState(() => _guestBrightness = value), () => _renderGuestEdits(event)),
-          _buildGuestAdjustment('Contrast', _guestContrast, 0.5, 1.8, (value) => setState(() => _guestContrast = value), () => _renderGuestEdits(event)),
-          _buildGuestAdjustment('Saturation', _guestSaturation, 0, 2, (value) => setState(() => _guestSaturation = value), () => _renderGuestEdits(event)),
-          _buildGuestAdjustment('Warmth', _guestWarmth, -1, 1, (value) => setState(() => _guestWarmth = value), () => _renderGuestEdits(event)),
-          Align(alignment: Alignment.centerRight, child: TextButton.icon(
-            onPressed: _filtering ? null : () { setState(() { _guestBrightness = 0; _guestContrast = 1; _guestSaturation = 1; _guestWarmth = 0; _selectedGuestFilter = 'none'; _showBefore = false; }); if (_selectedGuestPhotoIndex < _guestPhotoRecipes.length) _guestPhotoRecipes[_selectedGuestPhotoIndex] = const EditRecipe(); _renderGuestEdits(event); },
-            icon: const Icon(Icons.restart_alt), label: const Text('Reset this photo'),
-          )),
-          const SizedBox(height: AppSpacing.md),
-          const SizedBox(height: AppSpacing.lg),
-          Wrap(alignment: WrapAlignment.center, spacing: AppSpacing.sm, runSpacing: AppSpacing.sm, children: [
-            if (settings.allowRetakes && _retakesUsed < settings.maxRetakes)
-              OutlinedButton.icon(onPressed: _capturing || _printing || _sharing ? null : () => _capture(isRetake: true), icon: const Icon(Icons.refresh), label: const Text('Retake Last Photo')),
-            if (settings.qrSharingEnabled) FilledButton.icon(onPressed: _sharing || _filtering || _capturing ? null : () => _shareGuestPhoto(event), icon: const Icon(Icons.qr_code_2), label: Text(_sharing ? 'Preparing QR...' : 'Get Photo QR')),
-            FilledButton.tonalIcon(onPressed: _printing || _filtering || _capturing ? null : () => _printGuestPhoto(event), icon: const Icon(Icons.print_outlined), label: Text(_printing ? 'Preparing Print...' : 'Print My Photos')),
-          ]),
-          const SizedBox(height: AppSpacing.md),
-          OutlinedButton.icon(onPressed: _capturing || _printing || _sharing || _filtering ? null : _finishSession, icon: const Icon(Icons.done_all), label: const Text('Done - Start New Session')),
-        ],
-      )),
-    )));
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _applyGuestFilter(StudioEvent event, String filterId) async {
-    if (_filtering || _selectedGuestPhotoIndex >= _guestPhotoRecipes.length) return;
+    if (_filtering || _selectedGuestPhotoIndex >= _guestPhotoRecipes.length)
+      return;
     _selectedGuestFilter = filterId;
     _guestPhotoRecipes[_selectedGuestPhotoIndex] = _currentGuestRecipe();
     setState(() => _showBefore = false);
@@ -842,7 +1525,10 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         ..addAll(List<EditRecipe>.filled(_photos.length, const EditRecipe()));
     }
     _guestPhotoRecipes[_selectedGuestPhotoIndex] = _currentGuestRecipe();
-    setState(() { _filtering = true; _showBefore = false; });
+    setState(() {
+      _filtering = true;
+      _showBefore = false;
+    });
     final temporaryFiles = <File>[];
     try {
       await _persistGuestRecipes(event);
@@ -851,16 +1537,33 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       for (var index = 0; index < _photos.length; index++) {
         final photo = _photos[index];
         final recipe = _guestPhotoRecipes[index];
-        final isNeutral = recipe.filterId == 'none' && recipe.brightness == 0 && recipe.contrast == 1 && recipe.saturation == 1 && recipe.warmth == 0;
+        final isNeutral =
+            recipe.filterId == 'none' &&
+            recipe.brightness == 0 &&
+            recipe.contrast == 1 &&
+            recipe.saturation == 1 &&
+            recipe.warmth == 0;
         if (isNeutral) {
           processedPaths.add(photo.absolutePath);
           continue;
         }
-        final tempPath = p.join(Directory.systemTemp.path, 'ibs_guest_edit_${_uuid.v4()}.jpg');
+        final tempPath = p.join(
+          Directory.systemTemp.path,
+          'ibs_guest_edit_${_uuid.v4()}.jpg',
+        );
         temporaryFiles.add(File(tempPath));
-        processedPaths.add(await processor.applyRecipe(originalFilePath: photo.absolutePath, outputFilePath: tempPath, recipe: recipe));
+        processedPaths.add(
+          await processor.applyRecipe(
+            originalFilePath: photo.absolutePath,
+            outputFilePath: tempPath,
+            recipe: recipe,
+          ),
+        );
       }
-      final tempComposition = p.join(Directory.systemTemp.path, 'ibs_guest_composition_${_uuid.v4()}.jpg');
+      final tempComposition = p.join(
+        Directory.systemTemp.path,
+        'ibs_guest_composition_${_uuid.v4()}.jpg',
+      );
       temporaryFiles.add(File(tempComposition));
       final storage = ref.read(mediaStorageServiceProvider);
       final backgroundPath = await resolveTemplateBackgroundPath(
@@ -868,16 +1571,28 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         eventId: event.id,
         template: _sessionTemplate!,
       );
-      final overlays = await resolveTemplateOverlayPaths(storage: storage, eventId: event.id, template: _sessionTemplate!);
-      final result = await ref.read(templateCompositionServiceProvider).compose(
+      final overlays = await resolveTemplateOverlayPaths(
+        storage: storage,
+        eventId: event.id,
         template: _sessionTemplate!,
-        photoPaths: processedPaths,
-        outputPath: tempComposition,
-        backgroundPath: backgroundPath,
-        overlayAssetPaths: overlays,
       );
+      final result = await ref
+          .read(templateCompositionServiceProvider)
+          .compose(
+            template: _sessionTemplate!,
+            photoPaths: processedPaths,
+            outputPath: tempComposition,
+            backgroundPath: backgroundPath,
+            overlayAssetPaths: overlays,
+          );
       final bytes = await File(result.outputPath).readAsBytes();
-      final stored = await storage.writeSessionMediaAtomically(eventId: event.id, sessionId: _sessionId!, folder: SessionMediaFolder.finalOutput, fileName: 'composition_edit_${_uuid.v4()}.jpg', bytes: bytes);
+      final stored = await storage.writeSessionMediaAtomically(
+        eventId: event.id,
+        sessionId: _sessionId!,
+        folder: SessionMediaFolder.finalOutput,
+        fileName: 'composition_edit_${_uuid.v4()}.jpg',
+        bytes: bytes,
+      );
       final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
       final db = ref.read(studioDatabaseProvider);
       final updated = await db.customUpdate(
@@ -893,39 +1608,90 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         ],
         updates: {db.sessions},
       );
-      if (updated != 1) throw StateError('The session changed before the edited preview could be saved.');
-      if (mounted) setState(() { _compositionPath = stored.absolutePath; _compositionRelativePath = stored.relativePath; });
+      if (updated != 1)
+        throw StateError(
+          'The session changed before the edited preview could be saved.',
+        );
+      if (mounted)
+        setState(() {
+          _compositionPath = stored.absolutePath;
+          _compositionRelativePath = stored.relativePath;
+        });
     } catch (error) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not update photo preview: $error')));
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not update photo preview: $error')),
+        );
     } finally {
-      for (final file in temporaryFiles) { if (await file.exists()) await file.delete(); }
+      for (final file in temporaryFiles) {
+        if (await file.exists()) await file.delete();
+      }
       if (mounted) setState(() => _filtering = false);
     }
   }
+
   Future<void> _shareGuestPhoto(StudioEvent event) async {
-    if (_sharing || _filtering || !event.settings.qrSharingEnabled || _sessionId == null || _compositionRelativePath == null) return;
+    if (_sharing ||
+        _filtering ||
+        !event.settings.qrSharingEnabled ||
+        _sessionId == null ||
+        _compositionRelativePath == null)
+      return;
     setState(() => _sharing = true);
     try {
-      final url = await ref.read(localShareServerProvider).createShare(eventId: event.id, sessionId: _sessionId!, relativeFilePath: _compositionRelativePath!, lifetime: Duration(minutes: event.settings.qrExpiryMinutes.clamp(1, 1440)));
+      final url = await ref
+          .read(localShareServerProvider)
+          .createShare(
+            eventId: event.id,
+            sessionId: _sessionId!,
+            relativeFilePath: _compositionRelativePath!,
+            lifetime: Duration(
+              minutes: event.settings.qrExpiryMinutes.clamp(1, 1440),
+            ),
+          );
       if (!mounted) return;
-      await showDialog<void>(context: context, builder: (dialogContext) => AlertDialog(
-        title: const Text('Scan to Get Your Photo'),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          QrImageView(data: url, size: 220),
-          const SizedBox(height: AppSpacing.sm),
-          const Text('Connect your phone to the same Wi-Fi network as the photo booth.'),
-          SelectableText(url, textAlign: TextAlign.center),
-          Text('Link expires in ${event.settings.qrExpiryMinutes} minutes.'),
-        ]),
-        actions: [TextButton(onPressed: () => Navigator.of(dialogContext).pop(), child: const Text('Close'))],
-      ));
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Scan to Get Your Photo'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              QrImageView(data: url, size: 220),
+              const SizedBox(height: AppSpacing.sm),
+              const Text(
+                'Connect your phone to the same Wi-Fi network as the photo booth.',
+              ),
+              SelectableText(url, textAlign: TextAlign.center),
+              Text(
+                'Link expires in ${event.settings.qrExpiryMinutes} minutes.',
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Close'),
+            ),
+          ],
+        ),
+      );
     } catch (error) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not prepare photo QR: $error')));
-    } finally { if (mounted) setState(() => _sharing = false); }
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not prepare photo QR: $error')),
+        );
+    } finally {
+      if (mounted) setState(() => _sharing = false);
+    }
   }
 
   Future<void> _printGuestPhoto(StudioEvent event) async {
-    if (_printing || _filtering || _sessionId == null || _compositionRelativePath == null) return;
+    if (_printing ||
+        _filtering ||
+        _sessionId == null ||
+        _compositionRelativePath == null)
+      return;
     setState(() => _printing = true);
     try {
       final queue = ref.read(printQueueManagerProvider);
@@ -935,10 +1701,18 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
           context: context,
           builder: (dialogContext) => AlertDialog(
             title: const Text('Confirm Your Print'),
-            content: Text('Print ${event.settings.defaultPrintCopies} ${event.settings.defaultPrintCopies == 1 ? 'copy' : 'copies'} of your photo?'),
+            content: Text(
+              'Print ${event.settings.defaultPrintCopies} ${event.settings.defaultPrintCopies == 1 ? 'copy' : 'copies'} of your photo?',
+            ),
             actions: [
-              TextButton(onPressed: () => Navigator.of(dialogContext).pop(false), child: const Text('Not now')),
-              FilledButton(onPressed: () => Navigator.of(dialogContext).pop(true), child: const Text('Approve & Print')),
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('Not now'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                child: const Text('Approve & Print'),
+              ),
             ],
           ),
         );
@@ -955,7 +1729,11 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       if (job.status == PrintJobStatus.awaitingApproval) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Print request sent to the booth attendant for approval.')),
+            const SnackBar(
+              content: Text(
+                'Print request sent to the booth attendant for approval.',
+              ),
+            ),
           );
         }
         return;
@@ -965,24 +1743,33 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       }
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(
-            job.status == PrintJobStatus.needsVerification
-                ? 'Print submitted. Please collect your photo from the attendant.'
-                : job.status == PrintJobStatus.failed
-                    ? 'Print could not be submitted. Please ask the booth attendant.'
-                    : 'Print request added to the booth queue.',
-          )),
+          SnackBar(
+            content: Text(
+              job.status == PrintJobStatus.needsVerification
+                  ? 'Print submitted. Please collect your photo from the attendant.'
+                  : job.status == PrintJobStatus.failed
+                  ? 'Print could not be submitted. Please ask the booth attendant.'
+                  : 'Print request added to the booth queue.',
+            ),
+          ),
         );
       }
     } catch (error) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not queue print: $error')));
-    } finally { if (mounted) setState(() => _printing = false); }
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not queue print: $error')),
+        );
+    } finally {
+      if (mounted) setState(() => _printing = false);
+    }
   }
+
   @override
   Widget build(BuildContext context) {
     final event = ref.watch(eventControllerProvider).activeEvent;
     final cameraController = _driver.previewController;
-    final target = _sessionTargetShotCount ?? event?.settings.photosPerSession ?? 0;
+    final target =
+        _sessionTargetShotCount ?? event?.settings.photosPerSession ?? 0;
     final ready = cameraController?.value.isInitialized == true;
 
     return Scaffold(
@@ -992,14 +1779,28 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         foregroundColor: Colors.white,
         leading: IconButton(
           tooltip: widget.isGuestMode ? 'Leave session' : 'Back',
-          onPressed: _showCompletion ? _returnToWelcome : _leaveCaptureSafely,
+          onPressed: _recording || _stoppingRecording
+              ? null
+              : (_showCompletion ? _returnToWelcome : _leaveCaptureSafely),
           icon: const Icon(Icons.home_outlined),
         ),
-        title: Text(event == null ? 'Photo Capture' : (widget.isGuestMode ? event.name : (_sessionId == null ? 'Capture • ${event.name}' : 'Resume Session • ${event.name}'))),
+        title: Text(
+          event == null
+              ? 'Photo Capture'
+              : (widget.isGuestMode
+                    ? event.name
+                    : (_isVideoMode(event)
+                          ? 'Video • ${event.name}'
+                          : (_sessionId == null
+                                ? 'Capture • ${event.name}'
+                                : 'Resume Session • ${event.name}'))),
+        ),
         actions: [
           IconButton(
             tooltip: 'Switch built-in camera',
-            onPressed: _switchCamera,
+            onPressed: _isBusy || _driver.discoveredDevices.length < 2
+                ? null
+                : _switchCamera,
             icon: const Icon(Icons.cameraswitch_outlined),
           ),
         ],
@@ -1015,17 +1816,19 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
                 ),
               )
             : _showCompletion
-                ? _buildCompletion(event)
-                : _compositionPath != null && _photos.length >= target
-                ? _buildGuestReview(event)
-                : Column(
+            ? _buildCompletion(event)
+            : _compositionPath != null && _photos.length >= target
+            ? _buildGuestReview(event)
+            : Column(
                 children: [
                   Expanded(
                     child: Center(
                       child: AspectRatio(
                         aspectRatio: 4 / 3,
                         child: ClipRRect(
-                          borderRadius: BorderRadius.circular(AppSpacing.radiusLg),
+                          borderRadius: BorderRadius.circular(
+                            AppSpacing.radiusLg,
+                          ),
                           child: Stack(
                             fit: StackFit.expand,
                             children: [
@@ -1045,11 +1848,20 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
                                                 color: Colors.white54,
                                                 size: 64,
                                               ),
-                                              const SizedBox(height: AppSpacing.md),
+                                              const SizedBox(
+                                                height: AppSpacing.md,
+                                              ),
                                               OutlinedButton.icon(
-                                                onPressed: _connecting ? null : () => _connectCamera(preferred: _selectedCamera),
+                                                onPressed: _connecting
+                                                    ? null
+                                                    : () => _connectCamera(
+                                                        preferred:
+                                                            _selectedCamera,
+                                                      ),
                                                 icon: const Icon(Icons.refresh),
-                                                label: const Text('Connect Camera'),
+                                                label: const Text(
+                                                  'Connect Camera',
+                                                ),
                                               ),
                                             ],
                                           ),
@@ -1076,11 +1888,17 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
                                   alignment: Alignment.bottomCenter,
                                   child: Container(
                                     width: double.infinity,
-                                    padding: const EdgeInsets.all(AppSpacing.md),
-                                    color: Colors.red.shade900.withValues(alpha: .9),
+                                    padding: const EdgeInsets.all(
+                                      AppSpacing.md,
+                                    ),
+                                    color: Colors.red.shade900.withValues(
+                                      alpha: .9,
+                                    ),
                                     child: Text(
                                       _error!,
-                                      style: const TextStyle(color: Colors.white),
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -1096,94 +1914,227 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
                       children: [
                         Text(
                           _sequencePrompt,
-                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
+                        const SizedBox(height: AppSpacing.xs),
+                        Wrap(
+                          spacing: AppSpacing.xs,
+                          runSpacing: AppSpacing.xs,
+                          alignment: WrapAlignment.center,
+                          children: [
+                            Chip(
+                              label: Text(_selectedQualityPreset.label),
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            if (_isVideoMode(event))
+                              Chip(
+                                avatar: Icon(
+                                  _audioEnabled ? Icons.mic : Icons.mic_off,
+                                  size: 16,
+                                ),
+                                label: Text(
+                                  _audioEnabled ? 'Audio on' : 'Audio off',
+                                ),
+                                visualDensity: VisualDensity.compact,
+                              ),
+                          ],
+                        ),
+                        if (_cameraWarning != null) ...[
+                          const SizedBox(height: AppSpacing.xs),
+                          Text(
+                            _cameraWarning!,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Color(0xFFE0B45A),
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                        if (_audioPermissionDenied &&
+                            _isVideoMode(event) &&
+                            !ready) ...[
+                          const SizedBox(height: AppSpacing.xs),
+                          TextButton.icon(
+                            onPressed: _connecting
+                                ? null
+                                : () => _connectCamera(
+                                    preferred: _selectedCamera,
+                                    enableAudioOverride: false,
+                                  ),
+                            icon: const Icon(Icons.mic_off),
+                            label: const Text('Continue Without Audio'),
+                          ),
+                        ],
                         const SizedBox(height: AppSpacing.sm),
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
                             Text(
-                              '${_photos.length} / $target photos',
+                              _isVideoMode(event)
+                                  ? '${_recordingElapsedSeconds}s / ${event.settings.videoDurationSeconds.clamp(3, 180)}s'
+                                  : '${_photos.length} / $target photos',
                               style: const TextStyle(color: Colors.white),
                             ),
                             Text(
-                              _selectedCamera?.displayName ?? 'Camera not connected',
+                              _selectedCamera?.displayName ??
+                                  'Camera not connected',
                               style: const TextStyle(color: Colors.white70),
                             ),
                           ],
                         ),
                         const SizedBox(height: AppSpacing.sm),
                         LinearProgressIndicator(
-                          value: target == 0 ? 0 : _photos.length / target,
+                          value: _isVideoMode(event)
+                              ? (_recordingElapsedSeconds /
+                                        event.settings.videoDurationSeconds
+                                            .clamp(3, 180))
+                                    .clamp(0.0, 1.0)
+                              : (target == 0 ? 0 : _photos.length / target),
                           minHeight: 5,
                         ),
                         if (_composing) ...[
                           const SizedBox(height: AppSpacing.sm),
-                          const Text('Creating print-ready composition…', style: TextStyle(color: Colors.white70)),
+                          const Text(
+                            'Creating print-ready composition…',
+                            style: TextStyle(color: Colors.white70),
+                          ),
                         ],
                         const SizedBox(height: AppSpacing.md),
-                        Wrap(
-                          alignment: WrapAlignment.center,
-                          spacing: AppSpacing.sm,
-                          runSpacing: AppSpacing.sm,
-                          children: [
-                            if (_photos.isNotEmpty &&
-                                event.settings.allowRetakes &&
-                                _retakesUsed < event.settings.maxRetakes)
-                              OutlinedButton.icon(
-                                onPressed: _capturing || _autoSequenceActive ? null : () => _capture(isRetake: true),
-                                icon: const Icon(Icons.refresh),
-                                label: const Text('Retake Last'),
-                              ),
-                            if (_photos.length >= target)
-                              OutlinedButton.icon(
-                                onPressed: _capturing || _autoSequenceActive ? null : _finishSession,
-                                icon: const Icon(Icons.check_circle_outline),
-                                label: const Text('Finish & New Session'),
-                              ),
-                            if (_photos.length < target)
-                              FilledButton.icon(
-                                onPressed: !ready || _capturing || _autoSequenceActive || _composing
-                                    ? null
-                                    : (widget.isGuestMode ? _startAutoSequence : () => _startAutoSequence()),
-                                icon: const Icon(Icons.camera_alt),
-                                label: Text(
-                                  _autoSequenceActive || _capturing
-                                      ? 'Capturing…'
-                                      : _photos.isEmpty
-                                          ? 'Start $target-Photo Sequence'
-                                          : 'Continue Sequence',
+                        if (_isVideoMode(event))
+                          Wrap(
+                            alignment: WrapAlignment.center,
+                            spacing: AppSpacing.sm,
+                            runSpacing: AppSpacing.sm,
+                            children: [
+                              if (!_driver.capabilities.supportsVideo && ready)
+                                const Text(
+                                  'Video recording is unavailable on this camera.',
+                                  style: TextStyle(color: Color(0xFFE0B45A)),
                                 ),
-                              ),
-                            if (!widget.isGuestMode && _photos.length < target)
-                              OutlinedButton.icon(
-                                onPressed: !ready || _capturing || _autoSequenceActive || _composing
-                                    ? null
-                                    : () => _capture(),
-                                icon: const Icon(Icons.camera_outlined),
-                                label: const Text('Single Shot'),
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: AppSpacing.md),
-                        SizedBox(
-                          height: 76,
-                          child: ListView.separated(
-                            scrollDirection: Axis.horizontal,
-                            itemCount: _photos.length,
-                            separatorBuilder: (_, _) =>
-                                const SizedBox(width: AppSpacing.xs),
-                            itemBuilder: (context, index) => ClipRRect(
-                              borderRadius: BorderRadius.circular(8),
-                              child: Image.file(
-                                File(_photos[index].absolutePath),
-                                width: 76,
-                                height: 76,
-                                fit: BoxFit.cover,
+                              if (_countdown > 0)
+                                OutlinedButton.icon(
+                                  onPressed: _cancelCountdown,
+                                  icon: const Icon(Icons.close),
+                                  label: const Text('Cancel Countdown'),
+                                ),
+                              if (_recording)
+                                FilledButton.icon(
+                                  onPressed: _stoppingRecording
+                                      ? null
+                                      : () => _stopVideoRecording(
+                                          event,
+                                          interrupted: false,
+                                        ),
+                                  icon: const Icon(Icons.stop_circle_outlined),
+                                  label: Text(
+                                    _stoppingRecording
+                                        ? 'Saving…'
+                                        : 'Stop & Save Video',
+                                  ),
+                                )
+                              else
+                                FilledButton.icon(
+                                  onPressed:
+                                      !ready ||
+                                          !_driver.capabilities.supportsVideo ||
+                                          _isBusy ||
+                                          _countdown > 0
+                                      ? null
+                                      : () => _startVideoRecording(event),
+                                  icon: const Icon(Icons.videocam_outlined),
+                                  label: Text(
+                                    _stoppingRecording
+                                        ? 'Finalizing…'
+                                        : 'Start Video Recording',
+                                  ),
+                                ),
+                            ],
+                          )
+                        else
+                          Wrap(
+                            alignment: WrapAlignment.center,
+                            spacing: AppSpacing.sm,
+                            runSpacing: AppSpacing.sm,
+                            children: [
+                              if (_countdown > 0)
+                                OutlinedButton.icon(
+                                  onPressed: _cancelCountdown,
+                                  icon: const Icon(Icons.close),
+                                  label: const Text('Cancel Countdown'),
+                                ),
+                              if (_photos.isNotEmpty &&
+                                  event.settings.allowRetakes &&
+                                  _retakesUsed < event.settings.maxRetakes)
+                                OutlinedButton.icon(
+                                  onPressed:
+                                      _capturing ||
+                                          _autoSequenceActive ||
+                                          _recording
+                                      ? null
+                                      : () => _capture(isRetake: true),
+                                  icon: const Icon(Icons.refresh),
+                                  label: const Text('Retake Last'),
+                                ),
+                              if (_photos.length >= target)
+                                OutlinedButton.icon(
+                                  onPressed:
+                                      _capturing ||
+                                          _autoSequenceActive ||
+                                          _recording
+                                      ? null
+                                      : _finishSession,
+                                  icon: const Icon(Icons.check_circle_outline),
+                                  label: const Text('Finish & New Session'),
+                                ),
+                              if (_photos.length < target)
+                                FilledButton.icon(
+                                  onPressed: !ready || _isBusy
+                                      ? null
+                                      : () => _startAutoSequence(),
+                                  icon: const Icon(Icons.camera_alt),
+                                  label: Text(
+                                    _autoSequenceActive || _capturing
+                                        ? 'Capturing…'
+                                        : _photos.isEmpty
+                                        ? 'Start $target-Photo Sequence'
+                                        : 'Continue Sequence',
+                                  ),
+                                ),
+                              if (!widget.isGuestMode &&
+                                  _photos.length < target)
+                                OutlinedButton.icon(
+                                  onPressed: !ready || _isBusy
+                                      ? null
+                                      : () => _capture(),
+                                  icon: const Icon(Icons.camera_outlined),
+                                  label: const Text('Single Shot'),
+                                ),
+                            ],
+                          ),
+                        if (!_isVideoMode(event)) ...[
+                          const SizedBox(height: AppSpacing.md),
+                          SizedBox(
+                            height: 76,
+                            child: ListView.separated(
+                              scrollDirection: Axis.horizontal,
+                              itemCount: _photos.length,
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(width: AppSpacing.xs),
+                              itemBuilder: (context, index) => ClipRRect(
+                                borderRadius: BorderRadius.circular(8),
+                                child: Image.file(
+                                  File(_photos[index].absolutePath),
+                                  width: 76,
+                                  height: 76,
+                                  fit: BoxFit.cover,
+                                ),
                               ),
                             ),
                           ),
-                        ),
+                        ],
                       ],
                     ),
                   ),

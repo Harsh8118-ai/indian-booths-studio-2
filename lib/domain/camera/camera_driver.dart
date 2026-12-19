@@ -14,19 +14,47 @@ enum CameraConnectionStatus {
 enum StudioFlashMode { off, auto, always, torch }
 
 enum CameraQualityPreset {
-  standard('Standard (720p)'),
-  high('High (1080p)'),
-  veryHigh('Very High (4K / Max)'),
-  max('Maximum Sensor');
+  standard('720p target', 720),
+  high('1080p target', 1080),
+  veryHigh('4K target', 2160),
+  max('Sensor max', 0);
 
-  const CameraQualityPreset(this.label);
+  const CameraQualityPreset(this.label, this.targetShortEdgePx);
   final String label;
+  final int targetShortEdgePx;
+}
+
+class CameraBusyException extends StateError {
+  CameraBusyException(super.message);
+}
+
+class CameraActiveRecordingException extends StateError {
+  CameraActiveRecordingException(super.message);
+}
+
+class CameraRecordingStorageException extends StateError {
+  CameraRecordingStorageException(super.message);
+}
+
+class CameraPermissionDeniedException implements Exception {
+  const CameraPermissionDeniedException({
+    required this.message,
+    this.isAudio = false,
+  });
+
+  final String message;
+  final bool isAudio;
+
+  @override
+  String toString() => message;
 }
 
 /// Hardware capabilities exposed honestly by the active camera adapter.
 /// UI controls must consult this before showing zoom, flash, exposure, or video.
+/// Unverified capabilities default to `false` rather than being guessed.
 class CameraCapabilities {
   const CameraCapabilities({
+    this.capabilitiesVerified = false,
     this.supportsPhoto = false,
     this.supportsVideo = false,
     this.supportsZoom = false,
@@ -35,12 +63,17 @@ class CameraCapabilities {
     this.supportsFlash = false,
     this.supportsTorch = false,
     this.supportsExposure = false,
+    this.supportsExposurePoint = false,
     this.minExposureOffset = 0.0,
     this.maxExposureOffset = 0.0,
     this.supportsTapToFocus = false,
     this.supportsQualitySelection = false,
+    this.supportedPresets = const <CameraQualityPreset>[],
+    this.maxPhotoShortEdgePx,
+    this.maxVideoShortEdgePx,
   });
 
+  final bool capabilitiesVerified;
   final bool supportsPhoto;
   final bool supportsVideo;
   final bool supportsZoom;
@@ -49,10 +82,14 @@ class CameraCapabilities {
   final bool supportsFlash;
   final bool supportsTorch;
   final bool supportsExposure;
+  final bool supportsExposurePoint;
   final double minExposureOffset;
   final double maxExposureOffset;
   final bool supportsTapToFocus;
   final bool supportsQualitySelection;
+  final List<CameraQualityPreset> supportedPresets;
+  final int? maxPhotoShortEdgePx;
+  final int? maxVideoShortEdgePx;
 }
 
 class CameraDeviceInfo {
@@ -81,7 +118,13 @@ class CameraHealthSnapshot {
     this.flashMode = StudioFlashMode.off,
     this.exposureOffset = 0.0,
     this.qualityPreset = CameraQualityPreset.veryHigh,
+    this.requestedQualityPreset,
+    this.previewWidthPx,
+    this.previewHeightPx,
     this.isRecording = false,
+    this.isAudioEnabled = false,
+    this.audioPermissionDenied = false,
+    this.warningMessage,
   });
 
   final CameraConnectionStatus status;
@@ -92,7 +135,13 @@ class CameraHealthSnapshot {
   final StudioFlashMode flashMode;
   final double exposureOffset;
   final CameraQualityPreset qualityPreset;
+  final CameraQualityPreset? requestedQualityPreset;
+  final int? previewWidthPx;
+  final int? previewHeightPx;
   final bool isRecording;
+  final bool isAudioEnabled;
+  final bool audioPermissionDenied;
+  final String? warningMessage;
 }
 
 /// Hardware-agnostic camera abstraction.
@@ -111,8 +160,12 @@ abstract interface class CameraDriver {
     CameraDeviceInfo device, {
     CameraQualityPreset qualityPreset = CameraQualityPreset.veryHigh,
     bool enableAudio = false,
+    bool fallbackWithoutAudio = false,
   });
-  Future<void> disconnect();
+
+  /// Disconnects the camera. Implementations must refuse to silently discard
+  /// an active video recording unless [abortActiveRecording] is `true`.
+  Future<void> disconnect({bool abortActiveRecording = false});
 
   // Photo workflow
   Future<String> capturePhoto({required String outputPath});

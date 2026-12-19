@@ -66,7 +66,8 @@ final settingsRepositoryProvider = Provider<SettingsRepository>((ref) {
 });
 
 final mobileCameraDriverProvider = Provider<MobileCameraDriver>((ref) {
-  final driver = MobileCameraDriver();
+  final storage = ref.watch(mediaStorageServiceProvider);
+  final driver = MobileCameraDriver(storageEngine: storage);
   ref.onDispose(driver.dispose);
   return driver;
 });
@@ -85,10 +86,13 @@ final templateRepositoryProvider = Provider<TemplateRepository>((ref) {
   return DriftTemplateRepository(ref.watch(studioDatabaseProvider));
 });
 
-final templateCompositionServiceProvider = Provider<TemplateCompositionService>((ref) => const TemplateCompositionService());
+final templateCompositionServiceProvider = Provider<TemplateCompositionService>(
+  (ref) => const TemplateCompositionService(),
+);
 
-final imageProcessorProvider = Provider<ImageProcessor>((ref) => const RasterImageProcessor());
-
+final imageProcessorProvider = Provider<ImageProcessor>(
+  (ref) => const RasterImageProcessor(),
+);
 
 final localShareServerProvider = Provider<LocalShareServer>((ref) {
   final server = LocalShareServer(
@@ -107,10 +111,16 @@ final printQueueManagerProvider = Provider<PrintQueueManager>((ref) {
   );
 });
 
-final printerProfileRepositoryProvider = Provider<PrinterProfileRepository>((ref) => PrinterProfileRepository(ref.watch(studioDatabaseProvider)));
-final printerProfilesProvider = FutureProvider<List<PrinterProfile>>((ref) => ref.watch(printerProfileRepositoryProvider).list());
+final printerProfileRepositoryProvider = Provider<PrinterProfileRepository>(
+  (ref) => PrinterProfileRepository(ref.watch(studioDatabaseProvider)),
+);
+final printerProfilesProvider = FutureProvider<List<PrinterProfile>>(
+  (ref) => ref.watch(printerProfileRepositoryProvider).list(),
+);
 
-final sessionLifecycleManagerProvider = Provider<SessionLifecycleManager>((ref) {
+final sessionLifecycleManagerProvider = Provider<SessionLifecycleManager>((
+  ref,
+) {
   return SessionLifecycleManager(
     database: ref.watch(studioDatabaseProvider),
     storage: ref.watch(mediaStorageServiceProvider),

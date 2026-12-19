@@ -35,8 +35,11 @@ class SessionLifecycleManager {
     String sessionType = 'photo',
     String? sessionIdOverride,
   }) async {
-    if (sessionType != 'video' && (template == null || template.eventId != event.id)) {
-      throw StateError('A valid event-owned session template is required before capture.');
+    if (sessionType != 'video' &&
+        (template == null || template.eventId != event.id)) {
+      throw StateError(
+        'A valid event-owned session template is required before capture.',
+      );
     }
     final sessionId = sessionIdOverride ?? _uuid.v4();
     final now = _nowSec();
@@ -84,74 +87,113 @@ class SessionLifecycleManager {
     final captureId = _uuid.v4();
     final now = _nowSec();
 
-    await _database.transaction(() async {
-      final sessionRows = await _database.customSelect(
-        'SELECT state FROM sessions WHERE id = ? AND event_id = ? LIMIT 1',
-        variables: [Variable.withString(sessionId), Variable.withString(eventId)],
-      ).get();
-      if (sessionRows.isEmpty || sessionRows.single.read<String>('state') != 'capturing') {
-        throw StateError('This capture session is no longer active.');
-      }
-      if (isRetake) {
-        final replaced = await _database.customUpdate(
-          'UPDATE captures SET is_selected = 0, updated_at = ? '
-          'WHERE id = ? AND session_id = ? AND event_id = ? AND media_type = ? AND is_selected = 1',
-          variables: [
-            Variable.withInt(now),
-            Variable.withString(replacingCaptureId),
-            Variable.withString(sessionId),
-            Variable.withString(eventId),
-            Variable.withString('photo'),
+    try {
+      await _database.transaction(() async {
+        final sessionRows = await _database
+            .customSelect(
+              'SELECT state, session_type FROM sessions WHERE id = ? AND event_id = ? LIMIT 1',
+              variables: [
+                Variable.withString(sessionId),
+                Variable.withString(eventId),
+              ],
+            )
+            .get();
+        if (sessionRows.isEmpty ||
+            sessionRows.single.read<String>('state') != 'capturing') {
+          throw StateError('This capture session is no longer active.');
+        }
+        if (isRetake) {
+          final replaced = await _database.customUpdate(
+            'UPDATE captures SET is_selected = 0, updated_at = ? '
+            'WHERE id = ? AND session_id = ? AND event_id = ? AND media_type = ? AND is_selected = 1',
+            variables: [
+              Variable.withInt(now),
+              Variable.withString(replacingCaptureId),
+              Variable.withString(sessionId),
+              Variable.withString(eventId),
+              Variable.withString('photo'),
+            ],
+            updates: {_database.captures},
+          );
+          if (replaced != 1) {
+            throw StateError(
+              'The photo selected for retake is no longer available.',
+            );
+          }
+        } else {
+          final selected = await _database
+              .customSelect(
+                'SELECT COUNT(*) AS selected_count FROM captures '
+                'WHERE session_id = ? AND event_id = ? AND media_type = ? AND is_selected = 1',
+                variables: [
+                  Variable.withString(sessionId),
+                  Variable.withString(eventId),
+                  Variable.withString('photo'),
+                ],
+              )
+              .getSingle();
+          if (selected.read<int>('selected_count') != sequenceIndex) {
+            throw StateError(
+              'The photo sequence changed. Please retry this capture.',
+            );
+          }
+        }
+        await _database.customStatement(
+          'INSERT INTO captures (id, session_id, event_id, sequence_index, media_type, original_path, edited_path, edit_recipe_json, is_selected, is_retaken, width_px, height_px, byte_size, checksum_sha256, created_at, updated_at) '
+          'VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 1, ?, ?, ?, ?, ?, ?, ?)',
+          [
+            captureId,
+            sessionId,
+            eventId,
+            sequenceIndex,
+            'photo',
+            stored.relativePath,
+            isRetake ? 1 : 0,
+            widthPx,
+            heightPx,
+            stored.byteSize,
+            stored.sha256Checksum,
+            now,
+            now,
           ],
-          updates: {_database.captures},
         );
-        if (replaced != 1) {
-          throw StateError('The photo selected for retake is no longer available.');
-        }
-      } else {
-        final selected = await _database.customSelect(
-          'SELECT COUNT(*) AS selected_count FROM captures '
-          'WHERE session_id = ? AND event_id = ? AND media_type = ? AND is_selected = 1',
-          variables: [
-            Variable.withString(sessionId),
-            Variable.withString(eventId),
-            Variable.withString('photo'),
-          ],
-        ).getSingle();
-        if (selected.read<int>('selected_count') != sequenceIndex) {
-          throw StateError('The photo sequence changed. Please retry this capture.');
-        }
-      }
-      await _database.customStatement(
-        'INSERT INTO captures (id, session_id, event_id, sequence_index, media_type, original_path, edited_path, edit_recipe_json, is_selected, is_retaken, width_px, height_px, byte_size, checksum_sha256, created_at, updated_at) '
-        'VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 1, ?, ?, ?, ?, ?, ?, ?)',
-        [
-          captureId,
-          sessionId,
-          eventId,
-          sequenceIndex,
-          'photo',
-          stored.relativePath,
-          isRetake ? 1 : 0,
-          widthPx,
-          heightPx,
-          stored.byteSize,
-          stored.sha256Checksum,
-          now,
-          now,
-        ],
-      );
-    });
+      });
+    } catch (_) {
+      try {
+        await _storage.deleteMediaFile(
+          eventId: eventId,
+          relativePath: stored.relativePath,
+        );
+      } catch (_) {}
+      rethrow;
+    }
     return (captureId: captureId, media: stored);
   }
 
   /// Atomically stores a recorded video file and records it in SQLite.
+  ///
+  /// When [finalSessionState] is `'interrupted'`, the recorded clip is still
+  /// preserved in SQLite and on disk so operators can review or recover it
+  /// rather than silently losing guest footage. On DB failure, the newly
+  /// written video file is deleted to avoid orphaned media.
   Future<({String captureId, StoredMediaFile media})> recordVideoCapture({
     required String eventId,
     required String sessionId,
     required Uint8List bytes,
     String extension = 'mp4',
+    String finalSessionState = 'completed',
+    int widthPx = 0,
+    int heightPx = 0,
   }) async {
+    if (finalSessionState != 'completed' &&
+        finalSessionState != 'interrupted' &&
+        finalSessionState != 'reviewing') {
+      throw ArgumentError.value(
+        finalSessionState,
+        'finalSessionState',
+        'Must be completed, reviewing, or interrupted.',
+      );
+    }
     final fileName = _storage.generateUniqueFilename(
       prefix: 'video_clip',
       extension: extension,
@@ -166,46 +208,72 @@ class SessionLifecycleManager {
     final captureId = _uuid.v4();
     final now = _nowSec();
 
-    await _database.transaction(() async {
-      final sessionRows = await _database.customSelect(
-        'SELECT state FROM sessions WHERE id = ? AND event_id = ? LIMIT 1',
-        variables: [Variable.withString(sessionId), Variable.withString(eventId)],
-      ).get();
-      if (sessionRows.isEmpty || sessionRows.single.read<String>('state') != 'capturing') {
-        throw StateError('This video session is no longer active.');
-      }
-      await _database.customStatement(
-        'INSERT INTO captures (id, session_id, event_id, sequence_index, media_type, original_path, edited_path, edit_recipe_json, is_selected, is_retaken, width_px, height_px, byte_size, checksum_sha256, created_at, updated_at) '
-        'VALUES (?, ?, ?, 0, ?, ?, NULL, NULL, 1, 0, 0, 0, ?, ?, ?, ?)',
-        [
-          captureId,
-          sessionId,
-          eventId,
-          'video',
-          stored.relativePath,
-          stored.byteSize,
-          stored.sha256Checksum,
-          now,
-          now,
-        ],
-      );
-      final updated = await _database.customUpdate(
-        'UPDATE sessions SET state = ?, completed_at = ?, updated_at = ? '
-        'WHERE id = ? AND event_id = ? AND state = ?',
-        variables: [
-          Variable.withString('completed'),
-          Variable.withInt(now),
-          Variable.withInt(now),
-          Variable.withString(sessionId),
-          Variable.withString(eventId),
-          Variable.withString('capturing'),
-        ],
-        updates: {_database.sessions},
-      );
-      if (updated != 1) {
-        throw StateError('Could not finalize video session state.');
-      }
-    });
+    try {
+      await _database.transaction(() async {
+        final sessionRows = await _database
+            .customSelect(
+              'SELECT state, session_type FROM sessions WHERE id = ? AND event_id = ? LIMIT 1',
+              variables: [
+                Variable.withString(sessionId),
+                Variable.withString(eventId),
+              ],
+            )
+            .get();
+        if (sessionRows.isEmpty ||
+            sessionRows.single.read<String>('state') != 'capturing') {
+          throw StateError('This video session is no longer active.');
+        }
+        if (sessionRows.single.read<String>('session_type') != 'video') {
+          throw StateError(
+            'Cannot attach a video clip to a non-video session.',
+          );
+        }
+        await _database.customStatement(
+          'INSERT INTO captures (id, session_id, event_id, sequence_index, media_type, original_path, edited_path, edit_recipe_json, is_selected, is_retaken, width_px, height_px, byte_size, checksum_sha256, created_at, updated_at) '
+          'VALUES (?, ?, ?, 0, ?, ?, NULL, NULL, 1, 0, ?, ?, ?, ?, ?, ?)',
+          [
+            captureId,
+            sessionId,
+            eventId,
+            'video',
+            stored.relativePath,
+            widthPx,
+            heightPx,
+            stored.byteSize,
+            stored.sha256Checksum,
+            now,
+            now,
+          ],
+        );
+        final completedAt = finalSessionState == 'completed' ? now : null;
+        final updated = await _database.customUpdate(
+          'UPDATE sessions SET state = ?, completed_at = ?, updated_at = ? '
+          'WHERE id = ? AND event_id = ? AND state = ?',
+          variables: [
+            Variable.withString(finalSessionState),
+            completedAt == null
+                ? const Variable<int>(null)
+                : Variable.withInt(completedAt),
+            Variable.withInt(now),
+            Variable.withString(sessionId),
+            Variable.withString(eventId),
+            Variable.withString('capturing'),
+          ],
+          updates: {_database.sessions},
+        );
+        if (updated != 1) {
+          throw StateError('Could not finalize video session state.');
+        }
+      });
+    } catch (_) {
+      try {
+        await _storage.deleteMediaFile(
+          eventId: eventId,
+          relativePath: stored.relativePath,
+        );
+      } catch (_) {}
+      rethrow;
+    }
     return (captureId: captureId, media: stored);
   }
 
@@ -217,7 +285,9 @@ class SessionLifecycleManager {
     required List<EditRecipe> recipes,
   }) async {
     if (captureIds.length != recipes.length) {
-      throw StateError('Selected photo edits are out of sync with the session.');
+      throw StateError(
+        'Selected photo edits are out of sync with the session.',
+      );
     }
     final now = _nowSec();
     await _database.transaction(() async {
@@ -261,7 +331,9 @@ class SessionLifecycleManager {
       updates: {_database.sessions},
     );
     if (updated != 1) {
-      throw StateError('Session could not be completed because its state changed.');
+      throw StateError(
+        'Session could not be completed because its state changed.',
+      );
     }
   }
 
@@ -272,7 +344,7 @@ class SessionLifecycleManager {
     final now = _nowSec();
     final updated = await _database.customUpdate(
       'UPDATE sessions SET state = ?, updated_at = ? '
-      'WHERE id = ? AND event_id = ? AND state IN (?, ?)',
+      'WHERE id = ? AND event_id = ? AND state IN (?, ?, ?)',
       variables: [
         Variable.withString('interrupted'),
         Variable.withInt(now),
@@ -280,6 +352,7 @@ class SessionLifecycleManager {
         Variable.withString(eventId),
         Variable.withString('capturing'),
         Variable.withString('reviewing'),
+        Variable.withString('interrupted'),
       ],
       updates: {_database.sessions},
     );
